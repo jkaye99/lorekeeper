@@ -65,10 +65,13 @@ You can run Lorekeeper directly from the root of any target repository:
 
 ```bash
 # Basic usage
-cargo run -- --path ./my-project --output DOCS.md
+cargo run -- ./my-project --output DOCS.md
 
 # Forced regeneration (bypassing cache)
-cargo run -- --force --path ./my-project
+cargo run -- --force ./my-project
+
+# help
+cargo run -- --help 
 ```
 
 ### Configuration
@@ -78,7 +81,7 @@ Lorekeeper uses `clap` for command-line arguments. You can tune the model behavi
 cargo run -- \
   --scout-model gemini-3.1-flash-lite-preview \
   --scribe-model gemini-3.1-flash-lite-preview \
-  --path .
+  .
 ```
 
 ---
