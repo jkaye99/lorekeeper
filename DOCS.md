@@ -1,7 +1,5 @@
 # Lorekeeper
 
-![Lorekeeper Logo](https://raw.githubusercontent.com/username/repository/main/assets/lorekeeper_logo.svg) <!-- Replace with actual logo URL -->
-
 **Autonomous documentation engine for evolving codebases.**
 
 Lorekeeper is a powerful Rust-based command-line tool designed to automatically generate high-quality, professional `README.md` files for your projects. Leveraging advanced AI models and sophisticated code analysis techniques, Lorekeeper understands the structure and core logic of a codebase, then synthesizes this understanding into comprehensive documentation tailored for both developers and project managers.
@@ -72,25 +70,25 @@ The process begins with configuration and proceeds through several intelligent s
 
 ```mermaid
 graph TD
-    A[Start: Lorekeeper CLI] --> B{Configuration (config.rs)};
-    B --> C{Detect Changes? (Cache / Fingerprint)};
+    A[Start: Lorekeeper CLI] --> B{Configuration config.rs};
+    B --> C{Detect Changes? Cache / Fingerprint};
     C -- No Changes --> D[Exit: No Changes Detected];
-    C -- Changes / Force --> E[Discovery (DiscoveryEngine)];
-    E -- File Tree & Count --> F[Structural Analysis (Scout AI)];
-    F -- AnalysisReport (Critical Files, Summary) --> G[Context Gathering (DiscoveryEngine)];
-    G -- Skeletonized Code --> H[Documentation Generation (Scribe AI)];
+    C -- Changes / Force --> E[Discovery DiscoveryEngine];
+    E -- File Tree & Count --> F[Structural Analysis Scout AI];
+    F -- AnalysisReport Critical Files Summary --> G[Context Gathering DiscoveryEngine];
+    G -- Skeletonized Code --> H[Documentation Generation Scribe AI];
     H -- README.md --> I[Write Output File];
     I --> J[Update Cache];
     J --> K[End: README Generated];
 
-    subgraph "Core Components (lib.rs)"
+    subgraph Core Components lib.rs
         E
         F
         G
         H
     end
 
-    subgraph "Application Entry (main.rs)"
+    subgraph Application Entry main.rs
         A
         B
         C
@@ -215,7 +213,7 @@ You can build Lorekeeper directly from source:
 
 1.  **Clone the repository**:
     ```bash
-    git clone https://gitlab.com/your-username/lorekeeper.git
+    git clone https://gitlab.georgefox.edu/johnk/lorekeeper.git
     cd lorekeeper
     ```
 2.  **Build the project**:
@@ -288,7 +286,7 @@ Options:
 
 2.  **Generate a README for a specific project path**:
     ```bash
-    lorekeeper --path /path/to/my/awesome-project
+    lorekeeper -- /path/to/my/awesome-project
     ```
 
 3.  **Specify a custom output filename**:
