@@ -55,6 +55,9 @@ We intentionally choose **Skeletonization over Full-text Injection**. By strippi
 
 ### Prerequisites
 * Rust 2024 Edition installed.
+```bash
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+```
 * `GEMINI_API_KEY` environment variable set.
 
 ### Running Lorekeeper
