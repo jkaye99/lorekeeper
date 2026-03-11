@@ -1,0 +1,4 @@
+/target
+.env
+.lorekeeper_cache.json
+README_AI.md
