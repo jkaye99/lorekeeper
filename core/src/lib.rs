@@ -10,7 +10,7 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-mod skeletonizer;
+pub mod skeletonizer;
 use skeletonizer::Skeletonizer;
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema, Debug, Clone)]
