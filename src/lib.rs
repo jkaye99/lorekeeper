@@ -5,9 +5,10 @@ use rig::prelude::*;
 use rig_gemini_grpc::Client;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::time::UNIX_EPOCH;
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Parser, Query, QueryCursor};
 
@@ -17,10 +18,29 @@ pub struct AnalysisReport {
     pub summary: String,
 }
 
+#[derive(Deserialize, Serialize, Debug, Clone)]
+pub struct FileCacheEntry {
+    pub hash: String,
+    pub mtime: u64,
+}
+
 #[derive(Deserialize, Serialize)]
 pub struct CacheEntry {
     pub project_hash: String,
+    pub file_hashes: HashMap<String, FileCacheEntry>,
     pub analysis_report: Option<AnalysisReport>,
+}
+
+pub struct FileDiff {
+    pub changed: Vec<String>,
+    pub deleted: Vec<String>,
+    pub unchanged: Vec<String>,
+}
+
+impl FileDiff {
+    pub fn has_changes(&self) -> bool {
+        !self.changed.is_empty() || !self.deleted.is_empty()
+    }
 }
 
 struct ParserEngine;
@@ -173,27 +193,127 @@ fn extract_signature(node_text: &str, extension: &str) -> String {
 pub struct DiscoveryEngine;
 
 impl DiscoveryEngine {
-    pub fn compute_fingerprint(path: &Path) -> Result<String> {
+    fn hash_file(path: &Path) -> Result<String> {
+        let contents = fs::read(path)
+            .with_context(|| format!("Failed to read file for hashing: {}", path.display()))?;
         let mut hasher = Sha256::new();
-        let mut entries: Vec<_> = WalkBuilder::new(path)
+        hasher.update(&contents);
+        Ok(hex::encode(hasher.finalize()))
+    }
+
+    fn mtime(path: &Path) -> Result<u64> {
+        let metadata = fs::metadata(path)
+            .with_context(|| format!("Failed to read metadata for: {}", path.display()))?;
+        Ok(metadata.modified()?.duration_since(UNIX_EPOCH)?.as_secs())
+    }
+
+    pub fn compute_file_hashes(
+        root: &Path,
+        cached: &HashMap<String, FileCacheEntry>,
+    ) -> Result<(String, HashMap<String, FileCacheEntry>)> {
+        let mut entries: Vec<_> = WalkBuilder::new(root)
             .standard_filters(true)
             .build()
             .filter_map(|e| e.ok())
+            .filter(|e| e.path().is_file())
             .collect();
 
         entries.sort_by(|a, b| a.path().cmp(b.path()));
 
-        for entry in entries {
-            if entry.file_type().map_or(false, |f| f.is_file()) {
-                let file_path = entry.path();
-                hasher.update(file_path.to_string_lossy().as_bytes());
-                if let Ok(content) = fs::read(file_path) {
-                    hasher.update(&content);
+        let mut file_hashes: HashMap<String, FileCacheEntry> = HashMap::new();
+
+        for entry in &entries {
+            let path = entry.path();
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(path)
+                .to_string_lossy()
+                .to_string();
+            let current_mtime = Self::mtime(path).unwrap_or(0);
+
+            let hash = if let Some(cached_entry) = cached.get(&rel) {
+                if cached_entry.mtime == current_mtime {
+                    cached_entry.hash.clone()
+                } else {
+                    Self::hash_file(path).unwrap_or_default()
+                }
+            } else {
+                Self::hash_file(path).unwrap_or_default()
+            };
+
+            file_hashes.insert(
+                rel,
+                FileCacheEntry {
+                    hash,
+                    mtime: current_mtime,
+                },
+            );
+        }
+
+        let mut project_hasher = Sha256::new();
+        let mut sorted_keys: Vec<&String> = file_hashes.keys().collect();
+        sorted_keys.sort();
+        for key in sorted_keys {
+            project_hasher.update(key.as_bytes());
+            project_hasher.update(file_hashes[key].hash.as_bytes());
+        }
+        let project_hash = hex::encode(project_hasher.finalize());
+
+        Ok((project_hash, file_hashes))
+    }
+
+    pub fn diff_file_hashes(
+        current: &HashMap<String, FileCacheEntry>,
+        cached: &HashMap<String, FileCacheEntry>,
+    ) -> FileDiff {
+        let mut changed: Vec<String> = Vec::new();
+        let mut unchanged: Vec<String> = Vec::new();
+
+        for (path, entry) in current {
+            match cached.get(path) {
+                Some(cached_entry) if cached_entry.hash == entry.hash => {
+                    unchanged.push(path.clone());
+                }
+                _ => {
+                    changed.push(path.clone());
                 }
             }
         }
-        Ok(hex::encode(hasher.finalize()))
+
+        let deleted: Vec<String> = cached
+            .keys()
+            .filter(|path| !current.contains_key(*path))
+            .cloned()
+            .collect();
+
+        FileDiff {
+            changed,
+            deleted,
+            unchanged,
+        }
     }
+
+    // pub fn compute_fingerprint(path: &Path) -> Result<String> {
+    //     let mut hasher = Sha256::new();
+    //     let mut entries: Vec<_> = WalkBuilder::new(path)
+    //         .standard_filters(true)
+    //         .build()
+    //         .filter_map(|e| e.ok())
+    //         .collect();
+
+    //     entries.sort_by(|a, b| a.path().cmp(b.path()));
+
+    //     for entry in entries {
+    //         if entry.file_type().map_or(false, |f| f.is_file()) {
+    //             let file_path = entry.path();
+    //             hasher.update(file_path.to_string_lossy().as_bytes());
+    //             if let Ok(content) = fs::read(file_path) {
+    //                 hasher.update(&content);
+    //             }
+    //         }
+    //     }
+    //     Ok(hex::encode(hasher.finalize()))
+    // }
 
     pub fn build_directory_tree(root: &Path) -> (String, usize) {
         let mut entries: Vec<String> = WalkBuilder::new(root)
@@ -303,8 +423,51 @@ impl IntelligenceOrchestrator {
         );
 
         let raw_response = scout.prompt(&prompt_text).await?;
+        Self::parse_analysis_response(&raw_response)
+    }
 
-        let mut cleaned = raw_response
+    pub async fn run_incremental_analysis(
+        &self,
+        existing_report: &AnalysisReport,
+        changed_files: &[String],
+        deleted_files: &[String],
+    ) -> Result<AnalysisReport> {
+        let preamble = "You are a specialized code analysis tool. \
+                        You must ONLY output structured JSON. \
+                        Do not include any conversational text, markdown \
+                        formatting, or explanations. \
+                        Target schema: \
+                        {\"critical_files\": [\"path\"], \"summary\": \"string\"}";
+
+        let scout = self
+            .client
+            .agent(&self.scout_model)
+            .preamble(preamble)
+            .build();
+
+        let prompt_text = format!(
+            "You previously analyzed a codebase and produced the following report:\n\
+             <existing_report>\n{}\n</existing_report>\n\n\
+             The following files have changed or been added since that analysis:\n\
+             <changed_files>\n{}\n</changed_files>\n\n\
+             The following files have been deleted:\n\
+             <deleted_files>\n{}\n</deleted_files>\n\n\
+             Update the report to reflect these changes. Remove deleted files from \
+             critical_files if present. Add changed files if they introduce new \
+             architectural significance. Update the summary to reflect the current \
+             state of the project. \
+             Output ONLY the updated JSON object. Do not use markdown blocks.",
+            serde_json::to_string_pretty(existing_report).unwrap_or_default(),
+            changed_files.join("\n"),
+            deleted_files.join("\n"),
+        );
+
+        let raw_response = scout.prompt(&prompt_text).await?;
+        Self::parse_analysis_response(&raw_response)
+    }
+
+    fn parse_analysis_response(raw: &str) -> Result<AnalysisReport> {
+        let mut cleaned = raw
             .trim()
             .trim_start_matches("```json")
             .trim_start_matches("```")
@@ -322,7 +485,7 @@ impl IntelligenceOrchestrator {
             anyhow!(
                 "Failed to parse scout analysis response.\nError: {}\nRaw output:\n{}",
                 e,
-                raw_response
+                raw
             )
         })
     }
