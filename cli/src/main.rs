@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::config::AppConfig;
-use lorekeeper::{CacheEntry, DiscoveryEngine, FileCacheEntry, IntelligenceOrchestrator};
+use lorekeeper_core::{CacheEntry, DiscoveryEngine, FileCacheEntry, IntelligenceOrchestrator};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -72,6 +72,8 @@ async fn main() -> Result<()> {
         diff.deleted.len(),
         diff.unchanged.len()
     );
+
+    dbg!(diff.changed);
 
     let ai = IntelligenceOrchestrator::new(&config.scout_model, &config.scribe_model).await?;
     let (tree, total_files) = DiscoveryEngine::build_directory_tree(&root);
