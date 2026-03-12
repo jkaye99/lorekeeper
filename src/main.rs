@@ -2,11 +2,12 @@ mod config;
 
 use anyhow::{Context, Result};
 use clap::Parser;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
 use crate::config::AppConfig;
-use lorekeeper::{CacheEntry, DiscoveryEngine, IntelligenceOrchestrator};
+use lorekeeper::{CacheEntry, DiscoveryEngine, FileCacheEntry, IntelligenceOrchestrator};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -21,23 +22,56 @@ async fn main() -> Result<()> {
     let root = fs::canonicalize(&config.path)
         .with_context(|| format!("Path not found: {}", config.path.display()))?;
 
-    let fingerprint = DiscoveryEngine::compute_fingerprint(&root)?;
+    let existing_cache: Option<CacheEntry> = Path::new(cache_path)
+        .exists()
+        .then(|| fs::read_to_string(cache_path).ok())
+        .flatten()
+        .and_then(|data| serde_json::from_str(&data).ok());
 
-    if !config.force && Path::new(cache_path).exists() {
-        if let Ok(data) = fs::read_to_string(cache_path) {
-            if let Ok(cache) = serde_json::from_str::<CacheEntry>(&data) {
-                let output_valid = Path::new(&config.output)
-                    .metadata()
-                    .map(|m| m.len() > 0)
-                    .unwrap_or(false);
+    let cached_file_hashes: HashMap<String, FileCacheEntry> = existing_cache
+        .as_ref()
+        .map(|c| c.file_hashes.clone())
+        .unwrap_or_default();
 
-                if cache.project_hash == fingerprint && output_valid {
-                    println!("No detected changes since last run!");
-                    return Ok(());
-                }
-            }
+    let (project_hash, current_file_hashes) =
+        DiscoveryEngine::compute_file_hashes(&root, &cached_file_hashes)?;
+
+    let diff = DiscoveryEngine::diff_file_hashes(&current_file_hashes, &cached_file_hashes);
+
+    // if !config.force && Path::new(cache_path).exists() {
+    //     if let Ok(data) = fs::read_to_string(cache_path) {
+    //         if let Ok(cache) = serde_json::from_str::<CacheEntry>(&data) {
+    //             let output_valid = Path::new(&config.output)
+    //                 .metadata()
+    //                 .map(|m| m.len() > 0)
+    //                 .unwrap_or(false);
+
+    //             if cache.project_hash == fingerprint && output_valid {
+    //                 println!("No detected changes since last run!");
+    //                 return Ok(());
+    //             }
+    //         }
+    //     }
+    // }
+    //
+    if !config.force && !diff.has_changes() {
+        let output_valid = Path::new(&config.output)
+            .metadata()
+            .map(|m| m.len() > 0)
+            .unwrap_or(false);
+
+        if output_valid {
+            println!("The lore has not changed since the last run. Use --force to regenerate.");
+            return Ok(());
         }
     }
+
+    println!(
+        "Detected {} changed, {} deleted, {} unchanged files.",
+        diff.changed.len(),
+        diff.deleted.len(),
+        diff.unchanged.len()
+    );
 
     let ai = IntelligenceOrchestrator::new(&config.scout_model, &config.scribe_model).await?;
     let (tree, total_files) = DiscoveryEngine::build_directory_tree(&root);
@@ -79,7 +113,8 @@ async fn main() -> Result<()> {
         .with_context(|| format!("Failed to transcribe to {}", config.output))?;
 
     let cache = CacheEntry {
-        project_hash: fingerprint,
+        project_hash,
+        file_hashes: current_file_hashes,
         analysis_report: Some(report),
     };
     fs::write(cache_path, serde_json::to_string_pretty(&cache)?)
