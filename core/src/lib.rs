@@ -10,8 +10,8 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-mod parser;
-use parser::ParserEngine;
+mod skeletonizer;
+use skeletonizer::Skeletonizer;
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema, Debug, Clone)]
 pub struct AnalysisReport {
@@ -45,7 +45,7 @@ impl FileDiff {
 }
 
 pub fn skeletonize(path: &Path, content: &str) -> Result<String> {
-    ParserEngine::skeletonize(path, content)
+    Skeletonizer::skeletonize(path, content)
 }
 
 pub struct DiscoveryEngine;
@@ -196,7 +196,7 @@ impl DiscoveryEngine {
 
             match fs::read_to_string(&final_path) {
                 Ok(content) => {
-                    let body = ParserEngine::skeletonize(&final_path, &content)
+                    let body = Skeletonizer::skeletonize(&final_path, &content)
                         .unwrap_or_else(|_| content.clone());
 
                     println!("  . {}", file_path_str);
