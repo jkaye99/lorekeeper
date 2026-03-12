@@ -111,10 +111,15 @@ fn extract_signature(node_text: &str, extension: &str) -> String {
             let mut escape = false;
             let mut in_line_comment = false;
             let mut in_block_comment = false;
+            let mut ignore_until = 0;
 
             let mut body_brace_pos: Option<usize> = None;
 
             for (i, &b) in bytes.iter().enumerate() {
+                if i < ignore_until {
+                    continue;
+                }
+
                 if in_line_comment {
                     if b == b'\n' {
                         in_line_comment = false;
@@ -135,7 +140,18 @@ fn extract_signature(node_text: &str, extension: &str) -> String {
                 match b {
                     b'\\' => escape = true,
                     b'"' if !in_char => in_string = !in_string,
-                    b'\'' if !in_string => in_char = !in_char,
+                    b'\'' if !in_string => {
+                        // Lookahead to distinguish Rust lifetimes ('static) from char literals ('{')
+                        for j in (i + 1)..std::cmp::min(i + 8, bytes.len()) {
+                            if bytes[j] == b'\n' {
+                                break;
+                            }
+                            if bytes[j] == b'\'' {
+                                ignore_until = j + 1;
+                                break;
+                            }
+                        }
+                    }
                     b'/' if !in_string && !in_char => {
                         if i + 1 < bytes.len() {
                             if bytes[i + 1] == b'/' {
