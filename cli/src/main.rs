@@ -38,22 +38,6 @@ async fn main() -> Result<()> {
 
     let diff = DiscoveryEngine::diff_file_hashes(&current_file_hashes, &cached_file_hashes);
 
-    // if !config.force && Path::new(cache_path).exists() {
-    //     if let Ok(data) = fs::read_to_string(cache_path) {
-    //         if let Ok(cache) = serde_json::from_str::<CacheEntry>(&data) {
-    //             let output_valid = Path::new(&config.output)
-    //                 .metadata()
-    //                 .map(|m| m.len() > 0)
-    //                 .unwrap_or(false);
-
-    //             if cache.project_hash == fingerprint && output_valid {
-    //                 println!("No detected changes since last run!");
-    //                 return Ok(());
-    //             }
-    //         }
-    //     }
-    // }
-    //
     if !config.force && !diff.has_changes() {
         let output_valid = Path::new(&config.output)
             .metadata()

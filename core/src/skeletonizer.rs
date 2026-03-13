@@ -107,7 +107,7 @@ fn extract_signature(node_text: &str, extension: &str) -> String {
             let mut bracket_depth = 0;
 
             let mut in_string = false;
-            let mut in_char = false;
+            let in_char = false;
             let mut escape = false;
             let mut in_line_comment = false;
             let mut in_block_comment = false;

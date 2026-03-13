@@ -12,6 +12,7 @@ path = "src/lib.rs"
 anyhow.workspace = true
 hex.workspace = true
 ignore.workspace = true
+rayon.workspace = true
 rig-core.workspace = true
 rig-gemini-grpc.workspace = true
 rustls.workspace = true
