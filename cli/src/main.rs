@@ -1,4 +1,5 @@
 mod config;
+mod orchestrator;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -7,7 +8,8 @@ use std::fs;
 use std::path::Path;
 
 use crate::config::AppConfig;
-use lorekeeper_core::{CacheEntry, DiscoveryEngine, FileCacheEntry, IntelligenceOrchestrator};
+use crate::orchestrator::{AnalysisReport, IntelligenceOrchestrator};
+use lorekeeper_core::{CacheEntry, DiscoveryEngine, FileCacheEntry};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -22,7 +24,7 @@ async fn main() -> Result<()> {
     let root = fs::canonicalize(&config.path)
         .with_context(|| format!("Path not found: {}", config.path.display()))?;
 
-    let existing_cache: Option<CacheEntry> = Path::new(cache_path)
+    let existing_cache: Option<CacheEntry<AnalysisReport>> = Path::new(cache_path)
         .exists()
         .then(|| fs::read_to_string(cache_path).ok())
         .flatten()
@@ -83,17 +85,28 @@ async fn main() -> Result<()> {
         "Gathering context from {} critical files...",
         report.critical_files.len()
     );
-    let context = DiscoveryEngine::gather_context(&root, &report.critical_files);
 
-    if context.trim().is_empty() {
+    let gathered = DiscoveryEngine::gather_context(&root, &report.critical_files);
+
+    for (path, reason) in &gathered.failed {
+        eprintln!("Could not process {}: {}", path, reason);
+    }
+
+    if gathered.context.trim().is_empty() {
         eprintln!(
             "No file content could be gathered. Check that the scout's file paths are correct."
         );
         return Ok(());
     }
 
+    for path in &gathered.processed {
+        println!(" . {}", path);
+    }
+
     println!("recording the lore...");
-    let readme = ai.generate_documentation(&context, &report.summary).await?;
+    let readme = ai
+        .generate_documentation(&gathered.context, &report.summary)
+        .await?;
 
     fs::write(&config.output, readme)
         .with_context(|| format!("Failed to transcribe to {}", config.output))?;
@@ -101,7 +114,7 @@ async fn main() -> Result<()> {
     let cache = CacheEntry {
         project_hash,
         file_hashes: current_file_hashes,
-        analysis_report: Some(report),
+        metadata: Some(report),
     };
     fs::write(cache_path, serde_json::to_string_pretty(&cache)?)
         .context("Failed to write cache file")?;

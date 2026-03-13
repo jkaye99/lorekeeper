@@ -35,6 +35,10 @@ fn py_cache() -> &'static QueryCache {
     })
 }
 
+pub fn skeletonize(path: &Path, content: &str) -> Result<String> {
+    Skeletonizer::skeletonize(path, content)
+}
+
 pub struct Skeletonizer;
 
 impl Skeletonizer {
