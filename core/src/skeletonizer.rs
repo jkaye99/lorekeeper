@@ -2,7 +2,7 @@ use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
-use streaming_iterator::StreamingIterator;
+use tree_sitter::StreamingIterator;
 use tree_sitter::{Language, Parser, Query, QueryCursor};
 
 struct QueryCache {
@@ -57,7 +57,6 @@ impl Skeletonizer {
             .ok_or_else(|| anyhow!("Failed to parse file: {:?}", path))?;
 
         let mut cursor = QueryCursor::new();
-        cursor.set_max_start_depth(Some(1));
 
         let text_bytes = content.as_bytes();
         let mut matches = cursor.matches(&cache.query, tree.root_node(), text_bytes);
@@ -69,9 +68,8 @@ impl Skeletonizer {
         skeleton.push_str(&path.to_string_lossy());
         skeleton.push_str(" (implementation hidden)\n");
 
-        matches.advance();
-        while let Some(m) = matches.get() {
-            for capture in m.captures.iter() {
+        while let Some(m) = matches.next() {
+            for capture in m.captures {
                 let node = capture.node;
                 let range = (node.start_byte(), node.end_byte());
 
@@ -87,7 +85,6 @@ impl Skeletonizer {
                     }
                 }
             }
-            matches.advance();
         }
 
         if skeleton.lines().count() <= 1 {
@@ -141,7 +138,6 @@ fn extract_signature(node_text: &str, extension: &str) -> String {
                     b'\\' => escape = true,
                     b'"' if !in_char => in_string = !in_string,
                     b'\'' if !in_string => {
-                        // Lookahead to distinguish Rust lifetimes ('static) from char literals ('{')
                         for j in (i + 1)..std::cmp::min(i + 8, bytes.len()) {
                             if bytes[j] == b'\n' {
                                 break;
