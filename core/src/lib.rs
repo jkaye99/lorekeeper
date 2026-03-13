@@ -69,7 +69,6 @@ impl DiscoveryEngine {
             .standard_filters(true)
             .build()
             .filter_map(|e| e.ok())
-            // Use file_type() to avoid an expensive secondary OS syscall
             .filter(|e| e.file_type().map_or(false, |ft| ft.is_file()))
             .collect();
 
