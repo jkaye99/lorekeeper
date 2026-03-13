@@ -1,5 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use ignore::WalkBuilder;
+use rayon::prelude::*;
 use rig::completion::Prompt;
 use rig::prelude::*;
 use rig_gemini_grpc::Client;
@@ -51,6 +52,7 @@ pub fn skeletonize(path: &Path, content: &str) -> Result<String> {
 pub struct DiscoveryEngine;
 
 impl DiscoveryEngine {
+    #[inline(always)]
     fn hash_file(path: &Path) -> Result<String> {
         let contents = fs::read(path)
             .with_context(|| format!("Failed to read file for hashing: {}", path.display()))?;
@@ -59,64 +61,65 @@ impl DiscoveryEngine {
         Ok(hex::encode(hasher.finalize()))
     }
 
-    fn mtime(path: &Path) -> Result<u64> {
-        let metadata = fs::metadata(path)
-            .with_context(|| format!("Failed to read metadata for: {}", path.display()))?;
-        Ok(metadata.modified()?.duration_since(UNIX_EPOCH)?.as_secs())
-    }
-
     pub fn compute_file_hashes(
         root: &Path,
         cached: &HashMap<String, FileCacheEntry>,
     ) -> Result<(String, HashMap<String, FileCacheEntry>)> {
-        let mut entries: Vec<_> = WalkBuilder::new(root)
+        let entries: Vec<_> = WalkBuilder::new(root)
             .standard_filters(true)
             .build()
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_file())
+            .filter(|e| e.file_type().map_or(false, |ft| ft.is_file()))
             .collect();
 
-        entries.sort_by(|a, b| a.path().cmp(b.path()));
+        let file_hashes: HashMap<String, FileCacheEntry> = entries
+            .into_par_iter()
+            .filter_map(|entry| {
+                let path = entry.path();
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap_or(path)
+                    .to_string_lossy()
+                    .to_string();
 
-        let mut file_hashes: HashMap<String, FileCacheEntry> = HashMap::new();
+                let current_mtime = entry
+                    .metadata()
+                    .ok()
+                    .and_then(|m| m.modified().ok())
+                    .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
 
-        for entry in &entries {
-            let path = entry.path();
-            let rel = path
-                .strip_prefix(root)
-                .unwrap_or(path)
-                .to_string_lossy()
-                .to_string();
-            let current_mtime = Self::mtime(path).unwrap_or(0);
-
-            let hash = if let Some(cached_entry) = cached.get(&rel) {
-                if cached_entry.mtime == current_mtime {
-                    cached_entry.hash.clone()
+                let hash = if let Some(cached_entry) = cached.get(&rel) {
+                    if cached_entry.mtime == current_mtime {
+                        cached_entry.hash.clone()
+                    } else {
+                        Self::hash_file(path).unwrap_or_default()
+                    }
                 } else {
                     Self::hash_file(path).unwrap_or_default()
-                }
-            } else {
-                Self::hash_file(path).unwrap_or_default()
-            };
+                };
 
-            file_hashes.insert(
-                rel,
-                FileCacheEntry {
-                    hash,
-                    mtime: current_mtime,
-                },
-            );
-        }
+                Some((
+                    rel,
+                    FileCacheEntry {
+                        hash,
+                        mtime: current_mtime,
+                    },
+                ))
+            })
+            .collect();
 
         let mut project_hasher = Sha256::new();
         let mut sorted_keys: Vec<&String> = file_hashes.keys().collect();
-        sorted_keys.sort();
+        sorted_keys.sort_unstable();
+
         for key in sorted_keys {
             project_hasher.update(key.as_bytes());
             project_hasher.update(file_hashes[key].hash.as_bytes());
         }
-        let project_hash = hex::encode(project_hasher.finalize());
 
+        let project_hash = hex::encode(project_hasher.finalize());
         Ok((project_hash, file_hashes))
     }
 
@@ -125,16 +128,14 @@ impl DiscoveryEngine {
         cached: &HashMap<String, FileCacheEntry>,
     ) -> FileDiff {
         let mut changed: Vec<String> = Vec::new();
-        let mut unchanged: Vec<String> = Vec::new();
+        let mut unchanged: Vec<String> = Vec::with_capacity(current.len());
 
         for (path, entry) in current {
             match cached.get(path) {
                 Some(cached_entry) if cached_entry.hash == entry.hash => {
                     unchanged.push(path.clone());
                 }
-                _ => {
-                    changed.push(path.clone());
-                }
+                _ => changed.push(path.clone()),
             }
         }
 
@@ -156,59 +157,70 @@ impl DiscoveryEngine {
             .standard_filters(true)
             .build()
             .filter_map(|e| e.ok())
-            .filter(|e| e.path().is_file())
+            .filter(|e| e.file_type().map_or(false, |ft| ft.is_file()))
             .filter_map(|e| {
-                e.path()
-                    .strip_prefix(root)
-                    .ok()
-                    .map(|rel| format!("./{}", rel.to_string_lossy()))
+                e.path().strip_prefix(root).ok().map(|rel| {
+                    let mut s = String::with_capacity(rel.as_os_str().len() + 2);
+                    s.push_str("./");
+                    s.push_str(&rel.to_string_lossy());
+                    s
+                })
             })
             .collect();
 
-        entries.sort();
+        entries.sort_unstable();
 
         let count = entries.len();
         let tree = entries.join("\n");
-
         (tree, count)
     }
 
     pub fn gather_context(root: &Path, files: &[String]) -> String {
-        let mut context = String::new();
+        let parsed_blocks: Vec<String> = files
+            .par_iter()
+            .map(|file_path_str| {
+                let rel: std::path::PathBuf = std::path::Path::new(file_path_str)
+                    .components()
+                    .filter_map(|c| match c {
+                        std::path::Component::Normal(s) => Some(s),
+                        _ => None,
+                    })
+                    .collect();
 
-        for file_path_str in files {
-            let rel: std::path::PathBuf = std::path::Path::new(file_path_str)
-                .components()
-                .filter_map(|c| match c {
-                    std::path::Component::Normal(s) => Some(s),
-                    _ => None,
-                })
-                .collect();
-            let final_path = root.join(&rel);
-
-            if !final_path.starts_with(root) {
-                eprintln!(
-                    "[WARN] Skipping path outside of project root: {}",
-                    file_path_str
-                );
-                continue;
-            }
-
-            match fs::read_to_string(&final_path) {
-                Ok(content) => {
-                    let body = Skeletonizer::skeletonize(&final_path, &content)
-                        .unwrap_or_else(|_| content.clone());
-
-                    println!("  . {}", file_path_str);
-                    context.push_str(&format!("\n--- FILE: {} ---\n{}\n", file_path_str, body));
+                let final_path = root.join(&rel);
+                if !final_path.starts_with(root) {
+                    eprintln!(
+                        "[WARN] Skipping path outside of project root: {}",
+                        file_path_str
+                    );
+                    return String::new();
                 }
-                Err(e) => {
-                    eprintln!("[WARN] Could not read {}: {}", final_path.display(), e);
-                }
-            }
-        }
 
-        context
+                match fs::read_to_string(&final_path) {
+                    Ok(content) => {
+                        let body = Skeletonizer::skeletonize(&final_path, &content)
+                            .unwrap_or_else(|_| content);
+
+                        println!("  . {}", file_path_str);
+
+                        let capacity = file_path_str.len() + body.len() + 25;
+                        let mut block = String::with_capacity(capacity);
+                        block.push_str("\n--- FILE: ");
+                        block.push_str(file_path_str);
+                        block.push_str(" ---\n");
+                        block.push_str(&body);
+                        block.push('\n');
+                        block
+                    }
+                    Err(e) => {
+                        eprintln!("[WARN] Could not read {}: {}", final_path.display(), e);
+                        String::new()
+                    }
+                }
+            })
+            .collect();
+
+        parsed_blocks.join("")
     }
 }
 
