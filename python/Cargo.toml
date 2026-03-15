@@ -12,3 +12,4 @@ path = "src/lib.rs"
 [dependencies]
 lorekeeper-core = { path = "../core" }
 pyo3.workspace = true
+rayon.workspace = true

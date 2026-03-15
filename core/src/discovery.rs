@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::skeletonizer::Skeletonizer;
+use crate::skeletonizer::skeletonize;
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct FileCacheEntry {
@@ -185,8 +185,15 @@ impl DiscoveryEngine {
 
                 match fs::read_to_string(&final_path) {
                     Ok(content) => {
-                        let body = Skeletonizer::skeletonize(&final_path, &content)
-                            .unwrap_or_else(|_| content);
+                        let body = skeletonize(&final_path, &content)
+                            .map(|s| {
+                                if s.is_skeletonized() {
+                                    s.to_prompt_string()
+                                } else {
+                                    content.clone()
+                                }
+                            })
+                            .unwrap_or_else(|_| content.clone());
 
                         let capacity = file_path_str.len() + body.len() + 25;
                         let mut block = String::with_capacity(capacity);
