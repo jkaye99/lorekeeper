@@ -18,17 +18,23 @@ pub struct AppConfig {
     #[arg(short, long)]
     pub force: bool,
 
-    #[arg(long, default_value = "gemini-3-flash-preview")]
-    // #[arg(long, default_value = "gemini-3.1-flash-lite-preview")]
+    #[arg(long)]
+    pub template: Option<PathBuf>,
+
+    #[arg(long)]
+    pub refine: Option<String>,
+
+    // #[arg(long, default_value = "gemini-3-flash-preview")]
+    #[arg(long, default_value = "gemini-3.1-flash-lite-preview")]
     pub scout_model: String,
 
     // #[arg(long, default_value = "gemini-3-flash-preview")]
-    #[arg(long, default_value = "gemini-2.5-flash")]
-    // #[arg(long, default_value = "gemini-3.1-flash-lite-preview")]
+    // #[arg(long, default_value = "gemini-2.5-flash")]
+    #[arg(long, default_value = "gemini-3.1-flash-lite-preview")]
     pub scholar_model: String,
 
-    #[arg(long, default_value = "gemini-3-flash-preview")]
-    // #[arg(long, default_value = "gemini-3.1-flash-lite-preview")]
+    // #[arg(long, default_value = "gemini-3-flash-preview")]
+    #[arg(long, default_value = "gemini-3.1-flash-lite-preview")]
     pub scribe_model: String,
 
     #[arg(long)]

@@ -190,11 +190,15 @@ Return ONLY valid JSON matching this schema:
         &self,
         architecture: &ScholarReport,
         skeleton_context: &str,
+        template: Option<&str>,
     ) -> Result<String> {
-        let prompt = format!(
-            r#"Generate a professional README.md for this project.
-
-Follow this structure exactly:
+        let structure = match template {
+            Some(t) => format!(
+                "Follow this structure defined by the user's template:\n\n{}",
+                t
+            ),
+            None => String::from(
+                r#"Follow this structure exactly:
 
 # Project Overview
 
@@ -226,7 +230,14 @@ Explain how contributors should work with the repository.
 
 # Contributing
 
-Include contribution guidance and potential improvement areas.
+Include contribution guidance and potential improvement areas."#,
+            ),
+        };
+
+        let prompt = format!(
+            r#"Generate a professional README.md for this project.
+
+{}
 
 Architecture Analysis:
 
@@ -242,7 +253,7 @@ Important rules:
 - Focus on architecture and API relationships
 - Produce GitLab-compatible Markdown
 "#,
-            architecture.summary, skeleton_context
+            structure, architecture.summary, skeleton_context
         );
 
         let agent = self
@@ -258,6 +269,75 @@ Important rules:
             .prompt(&prompt)
             .await
             .context("Failed to generate documentation")
+    }
+
+    pub async fn refine_documentation(
+        &self,
+        existing_readme: &str,
+        architecture: &ScholarReport,
+        skeleton_context: &str,
+        feedback: &str,
+        template: Option<&str>,
+    ) -> Result<String> {
+        let structure = match template {
+            Some(t) => format!(
+                "Follow this structure defined by the user's template:\n\n{}",
+                t
+            ),
+            None => String::from(
+                r#"Preserve the existing document structure unless the feedback
+explicitly requests structural changes."#,
+            ),
+        };
+
+        let prompt = format!(
+            r#"You are refining an existing README.md based on user feedback.
+
+User feedback:
+
+<feedback>
+{}
+</feedback>
+
+{}
+
+Existing README (your starting point — improve it based on the feedback above):
+
+<existing_readme>
+{}
+</existing_readme>
+
+Architecture Analysis (ground truth for the project):
+
+{}
+
+Code Skeleton Context:
+
+{}
+
+Important rules:
+
+- Apply the feedback precisely — do not change sections unrelated to the feedback
+- Preserve all accurate content from the existing README
+- Implementations are intentionally hidden in the skeleton context
+- Produce GitLab-compatible Markdown
+"#,
+            feedback, structure, existing_readme, architecture.summary, skeleton_context
+        );
+
+        let agent = self
+            .client
+            .agent(&self.scribe_model)
+            .preamble(
+                "You are a senior software engineer refining high-quality developer documentation.",
+            )
+            .temperature(0.2)
+            .build();
+
+        agent
+            .prompt(&prompt)
+            .await
+            .context("Failed to refine documentation")
     }
 
     async fn run_json_agent<T>(&self, model: &str, initial_prompt: String) -> Result<T>
