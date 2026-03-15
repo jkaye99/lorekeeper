@@ -2,12 +2,76 @@ use anyhow::{Result, anyhow};
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::OnceLock;
-use tree_sitter::StreamingIterator;
-use tree_sitter::{Language, Parser, Query, QueryCursor};
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, StreamingIterator};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SourceLanguage {
+    Rust,
+    Python,
+    Unknown,
+}
+
+impl SourceLanguage {
+    fn item_suffix(self) -> &'static str {
+        match self {
+            SourceLanguage::Rust => " { ... }",
+            SourceLanguage::Python => ": ...",
+            SourceLanguage::Unknown => "",
+        }
+    }
+
+    fn container_open(self) -> &'static str {
+        match self {
+            SourceLanguage::Rust => " {",
+            SourceLanguage::Python => ":",
+            SourceLanguage::Unknown => "",
+        }
+    }
+
+    fn container_close(self) -> Option<&'static str> {
+        match self {
+            SourceLanguage::Rust => Some("}"),
+            SourceLanguage::Python => None,
+            SourceLanguage::Unknown => None,
+        }
+    }
+
+    fn is_container(self, node_kind: &str) -> bool {
+        match self {
+            SourceLanguage::Rust => matches!(node_kind, "impl_item" | "trait_item"),
+            SourceLanguage::Python => node_kind == "class_definition",
+            SourceLanguage::Unknown => false,
+        }
+    }
+
+    fn is_function(self, node_kind: &str) -> bool {
+        match self {
+            SourceLanguage::Rust => {
+                matches!(node_kind, "function_item" | "function_signature_item")
+            }
+            SourceLanguage::Python => {
+                matches!(node_kind, "function_definition" | "decorated_definition")
+            }
+            SourceLanguage::Unknown => false,
+        }
+    }
+
+    fn sig_end_byte(self, body: Node) -> usize {
+        match self {
+            SourceLanguage::Rust => body.start_byte(),
+            SourceLanguage::Python => body
+                .prev_sibling()
+                .map(|n| n.start_byte())
+                .unwrap_or(body.start_byte()),
+            SourceLanguage::Unknown => body.start_byte(),
+        }
+    }
+}
 
 struct QueryCache {
     language: Language,
     query: Query,
+    lang: SourceLanguage,
 }
 
 fn rust_cache() -> &'static QueryCache {
@@ -16,9 +80,21 @@ fn rust_cache() -> &'static QueryCache {
         let language = tree_sitter_rust::LANGUAGE.into();
         let query = Query::new(
             &language,
-            "(function_item) @cap (struct_item) @cap (enum_item) @cap (trait_item) @cap (impl_item) @cap",
-        ).expect("Rust query failed to compile");
-        QueryCache { language, query }
+            "(function_item) @cap
+             (struct_item) @cap
+             (enum_item) @cap
+             (trait_item) @cap
+             (impl_item) @cap
+             (const_item) @cap
+             (static_item) @cap
+             (type_item) @cap",
+        )
+        .expect("Rust query failed to compile");
+        QueryCache {
+            language,
+            query,
+            lang: SourceLanguage::Rust,
+        }
     })
 }
 
@@ -28,245 +104,271 @@ fn py_cache() -> &'static QueryCache {
         let language = tree_sitter_python::LANGUAGE.into();
         let query = Query::new(
             &language,
-            "(class_definition) @cap (function_definition) @cap",
+            "(class_definition) @cap
+             (function_definition) @cap
+             (decorated_definition) @cap",
         )
         .expect("Python query failed to compile");
-        QueryCache { language, query }
+        QueryCache {
+            language,
+            query,
+            lang: SourceLanguage::Python,
+        }
     })
 }
 
-pub fn skeletonize(path: &Path, content: &str) -> Result<String> {
-    Skeletonizer::skeletonize(path, content)
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ItemKind {
+    // Rust
+    Function,
+    Struct,
+    Enum,
+    Trait,
+    Impl,
+    Const,
+    Static,
+    TypeAlias,
+    // Python
+    Class,
 }
 
-pub struct Skeletonizer;
-
-impl Skeletonizer {
-    pub fn skeletonize(path: &Path, content: &str) -> Result<String> {
-        let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
-
-        let cache = match extension {
-            "rs" => rust_cache(),
-            "py" => py_cache(),
-            _ => return Ok(content.to_string()),
-        };
-
-        let mut parser = Parser::new();
-        parser
-            .set_language(&cache.language)
-            .map_err(|_| anyhow!("Tree-sitter language mismatch for .{}", extension))?;
-
-        let tree = parser
-            .parse(content, None)
-            .ok_or_else(|| anyhow!("Failed to parse file: {:?}", path))?;
-
-        let mut cursor = QueryCursor::new();
-
-        let text_bytes = content.as_bytes();
-        let mut matches = cursor.matches(&cache.query, tree.root_node(), text_bytes);
-
-        let mut seen: HashSet<(usize, usize)> = HashSet::with_capacity(64);
-        let mut skeleton = String::with_capacity(content.len() / 5);
-
-        skeleton.push_str("// [SKETCH] Architectural skeleton of ");
-        skeleton.push_str(&path.to_string_lossy());
-        skeleton.push_str(" (implementation hidden)\n");
-
-        while let Some(m) = matches.next() {
-            for capture in m.captures {
-                let node = capture.node;
-                let range = (node.start_byte(), node.end_byte());
-
-                if !seen.insert(range) {
-                    continue;
-                }
-
-                if let Ok(node_text) = node.utf8_text(text_bytes) {
-                    let sig = extract_signature(node_text, extension);
-                    if !sig.is_empty() {
-                        skeleton.push_str(&sig);
-                        skeleton.push('\n');
-                    }
-                }
+impl ItemKind {
+    fn from_node_kind(kind: &str) -> Self {
+        match kind {
+            "function_item" | "function_definition" | "function_signature_item" => {
+                ItemKind::Function
             }
-        }
-
-        if skeleton.lines().count() <= 1 {
-            Ok(content.to_string())
-        } else {
-            Ok(skeleton)
+            "struct_item" => ItemKind::Struct,
+            "enum_item" => ItemKind::Enum,
+            "trait_item" => ItemKind::Trait,
+            "impl_item" => ItemKind::Impl,
+            "const_item" => ItemKind::Const,
+            "static_item" => ItemKind::Static,
+            "type_item" => ItemKind::TypeAlias,
+            "class_definition" => ItemKind::Class,
+            _ => ItemKind::Function,
         }
     }
 }
 
-fn extract_signature(node_text: &str, extension: &str) -> String {
-    match extension {
-        "rs" => {
-            let bytes = node_text.as_bytes();
-            let mut angle_depth = 0;
-            let mut paren_depth = 0;
-            let mut bracket_depth = 0;
+#[derive(Debug, Clone)]
+pub struct SkeletonItem {
+    pub name: String,
+    pub signature: String,
+    pub kind: ItemKind,
+    pub range: (usize, usize),
+    pub children: Vec<SkeletonItem>,
+}
 
-            let mut in_string = false;
-            let in_char = false;
-            let mut escape = false;
-            let mut in_line_comment = false;
-            let mut in_block_comment = false;
-            let mut ignore_until = 0;
+#[derive(Debug)]
+pub struct Skeleton {
+    pub path: String,
+    pub items: Vec<SkeletonItem>,
+    is_skeletonized: bool,
+    lang: SourceLanguage,
+}
 
-            let mut body_brace_pos: Option<usize> = None;
+impl Skeleton {
+    pub fn is_skeletonized(&self) -> bool {
+        self.is_skeletonized
+    }
 
-            for (i, &b) in bytes.iter().enumerate() {
-                if i < ignore_until {
-                    continue;
+    pub fn to_prompt_string(&self) -> String {
+        let mut out = String::with_capacity(
+            self.items
+                .iter()
+                .map(|i| i.signature.len() + 64)
+                .sum::<usize>()
+                + 80,
+        );
+
+        out.push_str("// [SKETCH] Architectural skeleton of ");
+        out.push_str(&self.path);
+        out.push_str(" (implementation hidden)\n");
+
+        for item in &self.items {
+            if item.children.is_empty() {
+                out.push_str(&item.signature);
+                out.push('\n');
+            } else {
+                out.push_str(&item.signature);
+                out.push_str(self.lang.container_open());
+                out.push('\n');
+
+                for child in &item.children {
+                    out.push_str("    ");
+                    out.push_str(&child.signature);
+                    out.push('\n');
                 }
 
-                if in_line_comment {
-                    if b == b'\n' {
-                        in_line_comment = false;
-                    }
-                    continue;
-                }
-                if in_block_comment {
-                    if b == b'*' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-                        in_block_comment = false;
-                    }
-                    continue;
-                }
-                if escape {
-                    escape = false;
-                    continue;
-                }
-
-                match b {
-                    b'\\' => escape = true,
-                    b'"' if !in_char => in_string = !in_string,
-                    b'\'' if !in_string => {
-                        for j in (i + 1)..std::cmp::min(i + 8, bytes.len()) {
-                            if bytes[j] == b'\n' {
-                                break;
-                            }
-                            if bytes[j] == b'\'' {
-                                ignore_until = j + 1;
-                                break;
-                            }
-                        }
-                    }
-                    b'/' if !in_string && !in_char => {
-                        if i + 1 < bytes.len() {
-                            if bytes[i + 1] == b'/' {
-                                in_line_comment = true;
-                            } else if bytes[i + 1] == b'*' {
-                                in_block_comment = true;
-                            }
-                        }
-                    }
-                    b'<' if !in_string && !in_char => angle_depth += 1,
-                    b'>' if !in_string && !in_char => angle_depth = (angle_depth - 1).max(0),
-                    b'(' if !in_string && !in_char => paren_depth += 1,
-                    b')' if !in_string && !in_char => paren_depth = (paren_depth - 1).max(0),
-                    b'[' if !in_string && !in_char => bracket_depth += 1,
-                    b']' if !in_string && !in_char => bracket_depth = (bracket_depth - 1).max(0),
-
-                    b'{' if !in_string
-                        && !in_char
-                        && angle_depth == 0
-                        && paren_depth == 0
-                        && bracket_depth == 0 =>
-                    {
-                        body_brace_pos = Some(i);
-                        break;
-                    }
-                    _ => {}
+                if let Some(close) = self.lang.container_close() {
+                    out.push_str(close);
+                    out.push('\n');
                 }
             }
-
-            let sig = match body_brace_pos {
-                Some(pos) => &node_text[..pos],
-                None => node_text,
-            };
-            collapse_whitespace_and_format(sig.trim_end().trim_end_matches(';'), " { ... }")
         }
 
-        "py" => {
-            let mut paren_depth = 0;
-            let mut bracket_depth = 0;
-            let mut brace_depth = 0;
-            let mut in_string = false;
-            let mut string_char = '\0';
-            let mut escape = false;
-            let mut in_comment = false;
-            let mut sig_end: Option<usize> = None;
+        out
+    }
 
-            for (i, ch) in node_text.char_indices() {
-                if in_comment {
-                    if ch == '\n' {
-                        in_comment = false;
-                    }
-                    continue;
-                }
-                if escape {
-                    escape = false;
-                    continue;
-                }
-
-                match ch {
-                    '\\' => escape = true,
-                    '#' if !in_string => in_comment = true,
-                    '"' | '\'' => {
-                        if !in_string {
-                            in_string = true;
-                            string_char = ch;
-                        } else if string_char == ch {
-                            in_string = false;
-                        }
-                    }
-                    '(' if !in_string => paren_depth += 1,
-                    ')' if !in_string => paren_depth -= 1,
-                    '[' if !in_string => bracket_depth += 1,
-                    ']' if !in_string => bracket_depth -= 1,
-                    '{' if !in_string => brace_depth += 1,
-                    '}' if !in_string => brace_depth -= 1,
-
-                    ':' if !in_string
-                        && paren_depth <= 0
-                        && bracket_depth <= 0
-                        && brace_depth <= 0 =>
-                    {
-                        sig_end = Some(i);
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-
-            let sig = match sig_end {
-                Some(pos) => &node_text[..pos],
-                None => node_text.lines().next().unwrap_or(""),
-            };
-            collapse_whitespace_and_format(sig, ": ...")
+    fn empty(path: &Path, lang: SourceLanguage) -> Self {
+        Self {
+            path: path.to_string_lossy().to_string(),
+            items: Vec::new(),
+            is_skeletonized: false,
+            lang,
         }
-
-        _ => String::new(),
     }
 }
 
-#[inline]
-fn collapse_whitespace_and_format(sig: &str, suffix: &str) -> String {
-    let mut collapsed = String::with_capacity(sig.len() + suffix.len() + 1);
+pub fn skeletonize(path: &Path, content: &str) -> Result<Skeleton> {
+    let extension = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+
+    let cache = match extension {
+        "rs" => rust_cache(),
+        "py" => py_cache(),
+        _ => return Ok(Skeleton::empty(path, SourceLanguage::Unknown)),
+    };
+
+    let mut parser = Parser::new();
+    parser
+        .set_language(&cache.language)
+        .map_err(|_| anyhow!("Tree-sitter language mismatch for .{}", extension))?;
+
+    let tree = parser
+        .parse(content, None)
+        .ok_or_else(|| anyhow!("Failed to parse file: {:?}", path))?;
+
+    let mut cursor = QueryCursor::new();
+    cursor.set_max_start_depth(Some(1));
+
+    let text_bytes = content.as_bytes();
+    let mut matches = cursor.matches(&cache.query, tree.root_node(), text_bytes);
+
+    let mut seen: HashSet<(usize, usize)> = HashSet::with_capacity(64);
+    let mut items: Vec<SkeletonItem> = Vec::new();
+
+    while let Some(m) = matches.next() {
+        for capture in m.captures {
+            let node = capture.node;
+            let range = (node.start_byte(), node.end_byte());
+
+            if !seen.insert(range) {
+                continue;
+            }
+
+            if let Some(item) = build_item(node, text_bytes, cache.lang) {
+                items.push(item);
+            }
+        }
+    }
+
+    if items.is_empty() {
+        return Ok(Skeleton::empty(path, cache.lang));
+    }
+
+    Ok(Skeleton {
+        path: path.to_string_lossy().to_string(),
+        items,
+        is_skeletonized: true,
+        lang: cache.lang,
+    })
+}
+
+fn build_item(node: Node, source: &[u8], lang: SourceLanguage) -> Option<SkeletonItem> {
+    if node.kind() == "decorated_definition" {
+        let inner = node.child_by_field_name("definition")?;
+        return build_item(inner, source, lang);
+    }
+
+    let kind = ItemKind::from_node_kind(node.kind());
+    let range = (node.start_byte(), node.end_byte());
+
+    let name = node
+        .child_by_field_name("name")
+        .or_else(|| node.child_by_field_name("type"))
+        .and_then(|n| n.utf8_text(source).ok())
+        .unwrap_or("")
+        .to_string();
+
+    if lang.is_container(node.kind()) {
+        let body = find_body(node)?;
+        let sig_end = lang.sig_end_byte(body);
+        let header_raw = std::str::from_utf8(&source[node.start_byte()..sig_end]).ok()?;
+        let signature = collapse_lines(header_raw.trim_end());
+
+        let mut children = Vec::new();
+        let mut walk = body.walk();
+        for child in body.children(&mut walk) {
+            if lang.is_function(child.kind()) {
+                if let Some(method) = build_item(child, source, lang) {
+                    children.push(method);
+                }
+            }
+        }
+
+        Some(SkeletonItem {
+            name,
+            signature,
+            kind,
+            range,
+            children,
+        })
+    } else {
+        let signature = node_signature(node, source, lang)?;
+        Some(SkeletonItem {
+            name,
+            signature,
+            kind,
+            range,
+            children: Vec::new(),
+        })
+    }
+}
+
+fn node_signature(node: Node, source: &[u8], lang: SourceLanguage) -> Option<String> {
+    if let Some(body) = find_body(node) {
+        let sig_end = lang.sig_end_byte(body);
+        let raw = std::str::from_utf8(&source[node.start_byte()..sig_end]).ok()?;
+        Some(collapse_and_format(raw.trim_end(), lang.item_suffix()))
+    } else {
+        let full = node.utf8_text(source).ok()?;
+        Some(collapse_lines(full.trim()))
+    }
+}
+
+fn find_body(node: Node) -> Option<Node> {
+    if let Some(body) = node.child_by_field_name("body") {
+        return Some(body);
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor).find(|c| {
+        matches!(
+            c.kind(),
+            "field_declaration_list" | "ordered_field_declaration_list" | "enum_variant_list"
+        )
+    })
+}
+
+fn collapse_lines(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
     let mut first = true;
-
-    for line in sig.lines() {
+    for line in s.lines() {
         let trimmed = line.trim();
         if !trimmed.is_empty() {
             if !first {
-                collapsed.push(' ');
+                out.push(' ');
             }
-            collapsed.push_str(trimmed);
+            out.push_str(trimmed);
             first = false;
         }
     }
+    out
+}
 
+#[inline]
+fn collapse_and_format(sig: &str, suffix: &str) -> String {
+    let mut collapsed = collapse_lines(sig);
     collapsed.push_str(suffix);
     collapsed
 }
