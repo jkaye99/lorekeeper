@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::config::AppConfig;
-use crate::orchestrator::{AnalysisReport, IntelligenceOrchestrator};
+use crate::orchestrator::{ArchitectureReport, IntelligenceOrchestrator};
 use lorekeeper_core::{CacheEntry, DiscoveryEngine, FileCacheEntry};
 
 #[tokio::main]
@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
     let root = fs::canonicalize(&config.path)
         .with_context(|| format!("Path not found: {}", config.path.display()))?;
 
-    let existing_cache: Option<CacheEntry<AnalysisReport>> = Path::new(cache_path)
+    let existing_cache: Option<CacheEntry<ArchitectureReport>> = Path::new(cache_path)
         .exists()
         .then(|| fs::read_to_string(cache_path).ok())
         .flatten()
@@ -59,12 +59,14 @@ async fn main() -> Result<()> {
         diff.unchanged.len()
     );
 
-    dbg!(diff.changed);
+    let ai = IntelligenceOrchestrator::new(
+        &config.scout_model,
+        &config.architect_model,
+        &config.scribe_model,
+    )
+    .await?;
 
-    let ai = IntelligenceOrchestrator::new(&config.scout_model, &config.scribe_model).await?;
     let (tree, total_files) = DiscoveryEngine::build_directory_tree(&root);
-
-    dbg!(&tree);
 
     if tree.trim().is_empty() {
         eprintln!("The file tree is empty. Bypassing the AI, nothing to see here.");
@@ -76,17 +78,19 @@ async fn main() -> Result<()> {
         total_files
     );
 
-    let report = ai.run_structural_analysis(&tree).await?;
+    let scout_report = ai.scout_repository(&tree).await?;
 
-    dbg!(&report);
-    println!("I have learned something!: {}", report.summary);
+    println!(
+        "Scout identified {} critical files.",
+        scout_report.critical_files.len()
+    );
 
     println!(
         "Gathering context from {} critical files...",
-        report.critical_files.len()
+        scout_report.critical_files.len()
     );
 
-    let gathered = DiscoveryEngine::gather_context(&root, &report.critical_files);
+    let gathered = DiscoveryEngine::gather_context(&root, &scout_report.critical_files);
 
     for (path, reason) in &gathered.failed {
         eprintln!("Could not process {}: {}", path, reason);
@@ -103,9 +107,17 @@ async fn main() -> Result<()> {
         println!(" . {}", path);
     }
 
-    println!("recording the lore...");
+    println!("The architect is analyzing the system...");
+
+    let architecture = ai.analyze_architecture(&gathered.context).await?;
+
+    println!("Architecture summary:");
+    println!("{}", architecture.summary);
+
+    println!("Recording the lore...");
+
     let readme = ai
-        .generate_documentation(&gathered.context, &report.summary)
+        .generate_documentation(&architecture, &gathered.context)
         .await?;
 
     fs::write(&config.output, readme)
@@ -114,8 +126,9 @@ async fn main() -> Result<()> {
     let cache = CacheEntry {
         project_hash,
         file_hashes: current_file_hashes,
-        metadata: Some(report),
+        metadata: Some(architecture),
     };
+
     fs::write(cache_path, serde_json::to_string_pretty(&cache)?)
         .context("Failed to write cache file")?;
 
