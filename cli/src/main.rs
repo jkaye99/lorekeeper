@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::config::AppConfig;
-use crate::orchestrator::{ArchitectureReport, IntelligenceOrchestrator};
+use crate::orchestrator::{IntelligenceOrchestrator, ScholarReport};
 use lorekeeper_core::{CacheEntry, DiscoveryEngine, FileCacheEntry};
 
 #[tokio::main]
@@ -24,7 +24,7 @@ async fn main() -> Result<()> {
     let root = fs::canonicalize(&config.path)
         .with_context(|| format!("Path not found: {}", config.path.display()))?;
 
-    let existing_cache: Option<CacheEntry<ArchitectureReport>> = Path::new(cache_path)
+    let existing_cache: Option<CacheEntry<ScholarReport>> = Path::new(cache_path)
         .exists()
         .then(|| fs::read_to_string(cache_path).ok())
         .flatten()
@@ -61,7 +61,7 @@ async fn main() -> Result<()> {
 
     let ai = IntelligenceOrchestrator::new(
         &config.scout_model,
-        &config.architect_model,
+        &config.scholar_model,
         &config.scribe_model,
     )
     .await?;
