@@ -240,13 +240,13 @@ async fn main() -> Result<()> {
         s
     };
 
-    println!("The architect is analyzing the system...");
+    println!("The scholar is analyzing the system...");
 
     let architecture = ai
         .analyze_architecture(&critical_gathered.context, &critical_ranking_summary)
         .await?;
 
-    println!("Architecture summary:");
+    println!("Scholar summary:");
     println!("{}", architecture.summary);
 
     println!("Recording the lore...");
