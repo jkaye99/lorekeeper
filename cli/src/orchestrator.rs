@@ -2,22 +2,31 @@ use anyhow::{Context, Result, anyhow};
 use rig::completion::Prompt;
 use rig::prelude::*;
 use rig_gemini_grpc::Client;
+use schemars::schema_for;
 use serde::{Deserialize, Serialize};
 
+const MAX_RETRIES: usize = 3;
+
 #[derive(Deserialize, Serialize, schemars::JsonSchema, Debug, Clone)]
-pub struct AnalysisReport {
+pub struct ScoutReport {
     pub critical_files: Vec<String>,
+}
+
+#[derive(Deserialize, Serialize, schemars::JsonSchema, Debug, Clone)]
+pub struct ScholarReport {
+    pub components: Vec<String>,
     pub summary: String,
 }
 
 pub struct IntelligenceOrchestrator {
     client: Client,
     scout_model: String,
+    scholar_model: String,
     scribe_model: String,
 }
 
 impl IntelligenceOrchestrator {
-    pub async fn new(scout_model: &str, scribe_model: &str) -> Result<Self> {
+    pub async fn new(scout_model: &str, scholar_model: &str, scribe_model: &str) -> Result<Self> {
         let api_key = std::env::var("GEMINI_API_KEY")
             .context("GEMINI_API_KEY environment variable not set")?;
 
@@ -28,145 +37,280 @@ impl IntelligenceOrchestrator {
         Ok(Self {
             client,
             scout_model: scout_model.to_string(),
+            scholar_model: scholar_model.to_string(),
             scribe_model: scribe_model.to_string(),
         })
     }
 
-    pub async fn run_structural_analysis(&self, tree: &str) -> Result<AnalysisReport> {
-        let preamble = "You are a specialized code analysis tool. \
-                        You must ONLY output structured JSON. \
-                        Do not include any conversational text, markdown \
-                        formatting, or explanations. \
-                        Target schema: \
-                        {\"critical_files\": [\"path\"], \"summary\": \"string\"}";
-
-        let scout = self
-            .client
-            .agent(&self.scout_model)
-            .preamble(preamble)
-            .build();
-
-        let prompt_text = format!(
-            "Analyze the following directory tree and identify the files most \
-             foundational to understanding the architecture and functionality \
-             of the project. Prefer entry points, core logic modules, data \
-             models, and configuration over tests or generated files. \
-             For large projects (hundreds of files) aim to collect 40 to 50 \
-             critical files for analysis.\n\n\
-             <tree>\n{}\n</tree>\n\n\
-             Output ONLY the JSON object. Do not use markdown blocks.",
-            tree
-        );
-
-        let raw_response = scout.prompt(&prompt_text).await?;
-        Self::parse_analysis_response(&raw_response)
-    }
-
-    pub async fn run_incremental_analysis(
+    pub async fn scout_repository(
         &self,
-        existing_report: &AnalysisReport,
-        changed_files: &[String],
-        deleted_files: &[String],
-    ) -> Result<AnalysisReport> {
-        let preamble = "You are a specialized code analysis tool. \
-                        You must ONLY output structured JSON. \
-                        Do not include any conversational text, markdown \
-                        formatting, or explanations. \
-                        Target schema: \
-                        {\"critical_files\": [\"path\"], \"summary\": \"string\"}";
+        skeletonized_context: &str,
+        dependency_ranking: &str,
+    ) -> Result<ScoutReport> {
+        let schema = serde_json::to_string_pretty(&schema_for!(ScoutReport))?;
 
-        let scout = self
-            .client
-            .agent(&self.scout_model)
-            .preamble(preamble)
-            .build();
+        let prompt = format!(
+            r#"You are a repository analysis tool.
 
-        let prompt_text = format!(
-            "You previously analyzed a codebase and produced the following report:\n\
-             <existing_report>\n{}\n</existing_report>\n\n\
-             The following files have changed or been added since that analysis:\n\
-             <changed_files>\n{}\n</changed_files>\n\n\
-             The following files have been deleted:\n\
-             <deleted_files>\n{}\n</deleted_files>\n\n\
-             Update the report to reflect these changes. Remove deleted files from \
-             critical_files if present. Add changed files if they introduce new \
-             architectural significance. Update the summary to reflect the current \
-             state of the project. \
-             Output ONLY the updated JSON object. Do not use markdown blocks.",
-            serde_json::to_string_pretty(existing_report).unwrap_or_default(),
-            changed_files.join("\n"),
-            deleted_files.join("\n"),
+The following is the skeletonized source code of an entire codebase.
+Each file is shown with its public API — function signatures, types,
+impl blocks, and constants — with implementation bodies hidden.
+
+You also have a dependency ranking showing which files are most imported
+by other files in the project. High import counts are a strong signal of
+architectural centrality — weight these files heavily in your selection.
+
+Your task is to identify the files most critical for understanding
+the architecture of the project.
+
+Selection priority:
+
+1. Files with high import counts in the dependency ranking
+2. Application entrypoints (main.rs, cli.rs, app.py, etc.)
+3. Pipeline orchestrators and workflow drivers
+4. Core domain models and shared types
+5. Service modules implementing significant business logic
+6. Configuration loaders
+7. Infrastructure layers with broad dependencies
+
+Avoid selecting:
+
+- test files
+- generated files
+- migrations
+- vendored dependencies
+- build artifacts
+- files with only trivial re-exports
+
+For large repositories aim to select roughly 40–50 files.
+
+Dependency Ranking:
+
+<dependency_ranking>
+{}
+</dependency_ranking>
+
+Skeletonized Source:
+
+<skeletonized_source>
+{}
+</skeletonized_source>
+
+Return ONLY valid JSON matching this schema:
+
+<json_schema>
+{}
+</json_schema>
+"#,
+            dependency_ranking, skeletonized_context, schema
         );
 
-        let raw_response = scout.prompt(&prompt_text).await?;
-        Self::parse_analysis_response(&raw_response)
+        self.run_json_agent(&self.scout_model, prompt).await
     }
 
-    fn parse_analysis_response(raw: &str) -> Result<AnalysisReport> {
-        let mut cleaned = raw
-            .trim()
-            .trim_start_matches("```json")
-            .trim_start_matches("```")
-            .trim_end_matches("```")
-            .trim()
-            .to_string();
+    pub async fn analyze_architecture(
+        &self,
+        skeleton_context: &str,
+        dependency_ranking: &str,
+    ) -> Result<ScholarReport> {
+        let schema = serde_json::to_string_pretty(&schema_for!(ScholarReport))?;
 
-        if !cleaned.starts_with('{') {
-            if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
-                cleaned = cleaned[start..=end].to_string();
-            }
-        }
+        let prompt = format!(
+            r#"You are a software architecture analysis engine.
 
-        serde_json::from_str::<AnalysisReport>(&cleaned).map_err(|e| {
-            anyhow!(
-                "Failed to parse scout analysis response.\nError: {}\nRaw output:\n{}",
-                e,
-                raw
-            )
-        })
+The following code is **skeletonized source code**.
+Implementations are intentionally hidden but public APIs remain.
+
+You also have a dependency ranking showing which of these files are most
+imported by the other files in this set. Use this to ground your analysis
+in actual dependency relationships rather than inference from names alone.
+
+Your task is to infer the architectural structure of the system.
+
+Follow this reasoning process:
+
+STEP 1 — Identify Architectural Components
+
+A component is a subsystem responsible for a specific capability.
+
+Examples:
+
+- CLI interface
+- repository discovery
+- parsing / analysis engine
+- AI orchestration
+- documentation generation
+- configuration management
+
+List the major components present.
+
+STEP 2 — Map Files to Components
+
+Use the dependency ranking and API structure to determine which modules
+belong to each architectural component. Files with high import counts
+within this set are likely shared foundations used by multiple components.
+
+STEP 3 — Produce an Architectural Summary
+
+Explain how the components interact and form the overall system.
+
+Focus on:
+
+- subsystem responsibilities
+- data flow
+- design patterns
+- orchestration layers
+- which components depend on which
+
+Dependency Ranking:
+
+<dependency_ranking>
+{}
+</dependency_ranking>
+
+Code Skeletons:
+
+<code_skeletons>
+{}
+</code_skeletons>
+
+Return ONLY valid JSON matching this schema:
+
+<json_schema>
+{}
+</json_schema>
+"#,
+            dependency_ranking, skeleton_context, schema
+        );
+
+        self.run_json_agent(&self.scholar_model, prompt).await
     }
 
     pub async fn generate_documentation(
         &self,
-        context: &str,
-        scout_summary: &str,
+        architecture: &ScholarReport,
+        skeleton_context: &str,
     ) -> Result<String> {
-        let preamble = "You are a Staff Software Engineer and master technical writer. \
-                        Draft a professional, high-quality README fully compatible with \
-                        GitLab Flavored Markdown (GFM). Focus on technical accuracy, \
-                        architecture, usage, and deployment. Go in depth on the design \
-                        philosophy — the How and the Why matter as much as the What. \
-                        Include a table of contents. \
-                        The primary audience is developers who may contribute to the \
-                        project and project managers who need to understand the software.";
+        let prompt = format!(
+            r#"Generate a professional README.md for this project.
+
+Follow this structure exactly:
+
+# Project Overview
+
+# Table of Contents
+
+# Architecture
+
+Explain the system design and major components.
+
+# Technology Stack
+
+Explain major dependencies and design tradeoffs.
+
+# Code Structure
+
+Describe the key modules and their responsibilities.
+
+# Usage
+
+Provide example commands or code usage if applicable.
+
+# Deployment
+
+Explain how the software is deployed or run in production.
+
+# Development Workflow
+
+Explain how contributors should work with the repository.
+
+# Contributing
+
+Include contribution guidance and potential improvement areas.
+
+Architecture Analysis:
+
+{}
+
+Code Skeleton Context:
+
+{}
+
+Important rules:
+
+- Implementations are intentionally hidden
+- Focus on architecture and API relationships
+- Produce GitLab-compatible Markdown
+"#,
+            architecture.summary, skeleton_context
+        );
 
         let agent = self
             .client
             .agent(&self.scribe_model)
-            .preamble(preamble)
+            .preamble(
+                "You are a senior software engineer writing high-quality developer documentation.",
+            )
+            .temperature(0.2)
             .build();
-
-        let prompt = format!(
-            "Generate a high-quality, professional README.md fully compatible with GitLab.\n\n\
-             The following architectural summary was produced by a scout analysis pass \
-             and should inform the narrative framing of the document:\n\
-             <scout_summary>\n{}\n</scout_summary>\n\n\
-             Source context (skeletonized for brevity — full implementations \
-             are hidden but all public APIs are shown):\n\
-             <source_context>\n{}\n</source_context>\n\n\
-             Requirements:\n\
-             - Table of contents\n\
-             - Technology stack section explaining choices and tradeoffs\n\
-             - Architecture section covering the pipeline and design decisions\n\
-             - Usage and deployment section with concrete CLI examples\n\
-             - Contribution section with honest improvement areas\n\
-             - Code examples where they aid understanding",
-            scout_summary, context
-        );
 
         agent
             .prompt(&prompt)
             .await
-            .context("Failed to generate documentation from scribe model")
+            .context("Failed to generate documentation")
+    }
+
+    async fn run_json_agent<T>(&self, model: &str, initial_prompt: String) -> Result<T>
+    where
+        T: serde::de::DeserializeOwned,
+    {
+        let agent = self.client.agent(model).temperature(0.1).build();
+
+        let mut current_prompt = initial_prompt;
+
+        for attempt in 1..=MAX_RETRIES {
+            let raw = agent.prompt(&current_prompt).await?;
+
+            match Self::parse_json::<T>(&raw) {
+                Ok(parsed) => return Ok(parsed),
+                Err(e) => {
+                    if attempt == MAX_RETRIES {
+                        return Err(anyhow!(
+                            "Model failed to return valid JSON after {} attempts. Last error: {}",
+                            MAX_RETRIES,
+                            e
+                        ));
+                    }
+
+                    current_prompt = format!(
+                        "{}\n\n[SYSTEM]: Your previous response failed to parse as valid JSON. \
+                        Please correct the formatting and ensure your output exactly matches \
+                        the provided JSON schema. Error details: {}",
+                        current_prompt, e
+                    );
+                }
+            }
+        }
+
+        unreachable!()
+    }
+
+    fn parse_json<T: serde::de::DeserializeOwned>(text: &str) -> Result<T> {
+        let json = Self::extract_json(text)
+            .ok_or_else(|| anyhow!("No JSON object found in model response"))?;
+
+        serde_json::from_str(&json).map_err(|e| {
+            anyhow!(
+                "Failed to parse JSON from model response.\nError: {}\nRaw:\n{}",
+                e,
+                text
+            )
+        })
+    }
+
+    fn extract_json(text: &str) -> Option<String> {
+        let start = text.find('{')?;
+        let end = text.rfind('}')?;
+        Some(text[start..=end].to_string())
     }
 }
