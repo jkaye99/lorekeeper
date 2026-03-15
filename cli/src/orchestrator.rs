@@ -42,7 +42,11 @@ impl IntelligenceOrchestrator {
         })
     }
 
-    pub async fn scout_repository(&self, skeletonized_context: &str) -> Result<ScoutReport> {
+    pub async fn scout_repository(
+        &self,
+        skeletonized_context: &str,
+        dependency_ranking: &str,
+    ) -> Result<ScoutReport> {
         let schema = serde_json::to_string_pretty(&schema_for!(ScoutReport))?;
 
         let prompt = format!(
@@ -52,18 +56,22 @@ The following is the skeletonized source code of an entire codebase.
 Each file is shown with its public API — function signatures, types,
 impl blocks, and constants — with implementation bodies hidden.
 
+You also have a dependency ranking showing which files are most imported
+by other files in the project. High import counts are a strong signal of
+architectural centrality — weight these files heavily in your selection.
+
 Your task is to identify the files most critical for understanding
-the architecture of the project. You can now make this decision based
-on what each file actually contains, not just its name.
+the architecture of the project.
 
 Selection priority:
 
-1. Application entrypoints (main.rs, cli.rs, app.py, etc.)
-2. Pipeline orchestrators and workflow drivers
-3. Core domain models and shared types
-4. Service modules implementing significant business logic
-5. Configuration loaders
-6. Infrastructure layers with broad dependencies
+1. Files with high import counts in the dependency ranking
+2. Application entrypoints (main.rs, cli.rs, app.py, etc.)
+3. Pipeline orchestrators and workflow drivers
+4. Core domain models and shared types
+5. Service modules implementing significant business logic
+6. Configuration loaders
+7. Infrastructure layers with broad dependencies
 
 Avoid selecting:
 
@@ -75,6 +83,12 @@ Avoid selecting:
 - files with only trivial re-exports
 
 For large repositories aim to select roughly 40–50 files.
+
+Dependency Ranking:
+
+<dependency_ranking>
+{}
+</dependency_ranking>
 
 Skeletonized Source:
 
@@ -88,13 +102,17 @@ Return ONLY valid JSON matching this schema:
 {}
 </json_schema>
 "#,
-            skeletonized_context, schema
+            dependency_ranking, skeletonized_context, schema
         );
 
         self.run_json_agent(&self.scout_model, prompt).await
     }
 
-    pub async fn analyze_architecture(&self, skeleton_context: &str) -> Result<ScholarReport> {
+    pub async fn analyze_architecture(
+        &self,
+        skeleton_context: &str,
+        dependency_ranking: &str,
+    ) -> Result<ScholarReport> {
         let schema = serde_json::to_string_pretty(&schema_for!(ScholarReport))?;
 
         let prompt = format!(
@@ -102,6 +120,10 @@ Return ONLY valid JSON matching this schema:
 
 The following code is **skeletonized source code**.
 Implementations are intentionally hidden but public APIs remain.
+
+You also have a dependency ranking showing which of these files are most
+imported by the other files in this set. Use this to ground your analysis
+in actual dependency relationships rather than inference from names alone.
 
 Your task is to infer the architectural structure of the system.
 
@@ -124,8 +146,9 @@ List the major components present.
 
 STEP 2 — Map Files to Components
 
-Use file names and API structure to infer which modules belong
-to each architectural component.
+Use the dependency ranking and API structure to determine which modules
+belong to each architectural component. Files with high import counts
+within this set are likely shared foundations used by multiple components.
 
 STEP 3 — Produce an Architectural Summary
 
@@ -137,6 +160,13 @@ Focus on:
 - data flow
 - design patterns
 - orchestration layers
+- which components depend on which
+
+Dependency Ranking:
+
+<dependency_ranking>
+{}
+</dependency_ranking>
 
 Code Skeletons:
 
@@ -150,7 +180,7 @@ Return ONLY valid JSON matching this schema:
 {}
 </json_schema>
 "#,
-            skeleton_context, schema
+            dependency_ranking, skeleton_context, schema
         );
 
         self.run_json_agent(&self.scholar_model, prompt).await

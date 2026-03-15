@@ -330,11 +330,63 @@ fn node_signature(node: Node, source: &[u8], lang: SourceLanguage) -> Option<Str
     if let Some(body) = find_body(node) {
         let sig_end = lang.sig_end_byte(body);
         let raw = std::str::from_utf8(&source[node.start_byte()..sig_end]).ok()?;
-        Some(collapse_and_format(raw.trim_end(), lang.item_suffix()))
+        let sig = collapse_lines(raw.trim_end());
+
+        if lang == SourceLanguage::Python {
+            if let Some(doc) = extract_docstring(body, source) {
+                return Some(format!("{}:\n    {}\n    ...", sig, doc));
+            }
+        }
+
+        Some(collapse_and_format(&sig, lang.item_suffix()))
     } else {
         let full = node.utf8_text(source).ok()?;
         Some(collapse_lines(full.trim()))
     }
+}
+
+fn extract_docstring(body: Node, source: &[u8]) -> Option<String> {
+    let mut cursor = body.walk();
+    let first_stmt = body.children(&mut cursor).next()?;
+
+    if first_stmt.kind() != "expression_statement" {
+        return None;
+    }
+
+    let string_node = {
+        let mut c = first_stmt.walk();
+        first_stmt.children(&mut c).find(|n| n.kind() == "string")?
+    };
+
+    let raw = string_node.utf8_text(source).ok()?;
+
+    let inner = raw
+        .trim_start_matches("\"\"\"")
+        .trim_start_matches("'''")
+        .trim_start_matches('"')
+        .trim_start_matches('\'');
+
+    let first_line = inner.lines().map(|l| l.trim()).find(|l| !l.is_empty())?;
+
+    let quote = if raw.starts_with("\"\"\"") || raw.starts_with("'''") {
+        "\"\"\""
+    } else {
+        "\""
+    };
+
+    let clean = first_line
+        .trim_end_matches("\"\"\"")
+        .trim_end_matches("'''")
+        .trim_end_matches('"')
+        .trim_end_matches('\'')
+        .trim_end_matches('.')
+        .trim();
+
+    if clean.is_empty() {
+        return None;
+    }
+
+    Some(format!("{}{}...{}", quote, clean, quote))
 }
 
 fn find_body(node: Node) -> Option<Node> {

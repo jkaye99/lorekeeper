@@ -9,7 +9,7 @@ use std::path::Path;
 
 use crate::config::AppConfig;
 use crate::orchestrator::{IntelligenceOrchestrator, ScholarReport};
-use lorekeeper_core::{CacheEntry, DiscoveryEngine, FileCacheEntry};
+use lorekeeper_core::{CacheEntry, DependencyGraph, DiscoveryEngine, FileCacheEntry};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -48,6 +48,49 @@ async fn main() -> Result<()> {
 
         println!("\n--- PROMPT STRING ---");
         println!("{}", skeleton.to_prompt_string());
+
+        let root = fs::canonicalize(&config.path)
+            .with_context(|| format!("Path not found: {}", config.path.display()))?;
+
+        let (listing, _) = DiscoveryEngine::build_directory_tree(&root);
+        let all_files: Vec<String> = listing.lines().map(|l| l.to_string()).collect();
+        let dep_graph = DependencyGraph::build(&root, &all_files);
+
+        dbg!(&dep_graph);
+
+        let inspect_rel = fs::canonicalize(inspect_path)
+            .ok()
+            .and_then(|abs| {
+                abs.strip_prefix(&root)
+                    .ok()
+                    .map(|r| r.to_string_lossy().to_string())
+            })
+            .unwrap_or_else(|| inspect_path.to_string_lossy().to_string());
+
+        println!("\n--- DEPENDENCIES ---");
+
+        let deps = dep_graph.dependencies_of(&inspect_rel);
+        if deps.is_empty() {
+            println!("Imports:   (none resolved within project)");
+        } else {
+            println!("Imports ({}):", deps.len());
+            for d in deps {
+                println!("  → {}", d);
+            }
+        }
+
+        let dependents = dep_graph.dependents_of(&inspect_rel);
+        if dependents.is_empty() {
+            println!("Imported by: (none within project)");
+        } else {
+            println!("Imported by ({}):", dependents.len());
+            for d in &dependents {
+                println!("  ← {}", d);
+            }
+        }
+
+        println!("In-degree:  {}", dep_graph.in_degree(&inspect_rel));
+        println!("Out-degree: {}", dep_graph.out_degree(&inspect_rel));
 
         return Ok(());
     }
@@ -119,6 +162,25 @@ async fn main() -> Result<()> {
 
     println!("  Skeletonized {} files.", gathered.processed.len());
 
+    println!("Building dependency graph...");
+    let dep_graph = DependencyGraph::build(&root, &all_files);
+    let top_imported = dep_graph.most_imported(30);
+
+    dbg!(&dep_graph);
+    dbg!(&top_imported);
+
+    let ranking_summary = if top_imported.is_empty() {
+        String::from("No intra-project imports detected.")
+    } else {
+        let mut s = String::from("Files ranked by how many other project files import them:\n");
+        for (file, count) in &top_imported {
+            s.push_str(&format!("  {} — imported by {} file(s)\n", file, count));
+        }
+        s
+    };
+
+    dbg!(&ranking_summary);
+
     let ai = IntelligenceOrchestrator::new(
         &config.scout_model,
         &config.scholar_model,
@@ -128,7 +190,9 @@ async fn main() -> Result<()> {
 
     println!("The scout is reading the code...");
 
-    let scout_report = ai.scout_repository(&gathered.context).await?;
+    let scout_report = ai
+        .scout_repository(&gathered.context, &ranking_summary)
+        .await?;
 
     println!(
         "Scout identified {} critical files.",
@@ -150,9 +214,37 @@ async fn main() -> Result<()> {
         println!("  . {}", path);
     }
 
+    let critical_set: std::collections::HashSet<&str> = scout_report
+        .critical_files
+        .iter()
+        .map(|f| f.trim_start_matches("./"))
+        .collect();
+
+    let critical_ranking: Vec<(String, usize)> = dep_graph
+        .most_imported(scout_report.critical_files.len())
+        .into_iter()
+        .filter(|(f, _)| critical_set.contains(f.as_str()))
+        .collect();
+
+    let critical_ranking_summary = if critical_ranking.is_empty() {
+        String::from("No intra-project imports detected among critical files.")
+    } else {
+        let mut s =
+            String::from("Critical files ranked by how many other critical files import them:\n");
+        for (file, count) in &critical_ranking {
+            s.push_str(&format!(
+                "  {} — imported by {} critical file(s)\n",
+                file, count
+            ));
+        }
+        s
+    };
+
     println!("The architect is analyzing the system...");
 
-    let architecture = ai.analyze_architecture(&critical_gathered.context).await?;
+    let architecture = ai
+        .analyze_architecture(&critical_gathered.context, &critical_ranking_summary)
+        .await?;
 
     println!("Architecture summary:");
     println!("{}", architecture.summary);
