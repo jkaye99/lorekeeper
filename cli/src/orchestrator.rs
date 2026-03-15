@@ -42,39 +42,45 @@ impl IntelligenceOrchestrator {
         })
     }
 
-    pub async fn scout_repository(&self, tree: &str) -> Result<ScoutReport> {
+    pub async fn scout_repository(&self, skeletonized_context: &str) -> Result<ScoutReport> {
         let schema = serde_json::to_string_pretty(&schema_for!(ScoutReport))?;
 
         let prompt = format!(
             r#"You are a repository analysis tool.
 
-Analyze the following directory tree and select the files most critical
-for understanding the architecture of the project.
+The following is the skeletonized source code of an entire codebase.
+Each file is shown with its public API — function signatures, types,
+impl blocks, and constants — with implementation bodies hidden.
+
+Your task is to identify the files most critical for understanding
+the architecture of the project. You can now make this decision based
+on what each file actually contains, not just its name.
 
 Selection priority:
 
 1. Application entrypoints (main.rs, cli.rs, app.py, etc.)
 2. Pipeline orchestrators and workflow drivers
 3. Core domain models and shared types
-4. Service modules implementing business logic
+4. Service modules implementing significant business logic
 5. Configuration loaders
-6. Infrastructure layers
+6. Infrastructure layers with broad dependencies
 
 Avoid selecting:
 
-- tests
+- test files
 - generated files
 - migrations
 - vendored dependencies
 - build artifacts
+- files with only trivial re-exports
 
 For large repositories aim to select roughly 40–50 files.
 
-Repository Tree:
+Skeletonized Source:
 
-<repository_tree>
+<skeletonized_source>
 {}
-</repository_tree>
+</skeletonized_source>
 
 Return ONLY valid JSON matching this schema:
 
@@ -82,7 +88,7 @@ Return ONLY valid JSON matching this schema:
 {}
 </json_schema>
 "#,
-            tree, schema
+            skeletonized_context, schema
         );
 
         self.run_json_agent(&self.scout_model, prompt).await
@@ -248,8 +254,8 @@ Important rules:
 
                     current_prompt = format!(
                         "{}\n\n[SYSTEM]: Your previous response failed to parse as valid JSON. \
-                        Please correct the formatting and ensure your output exactly matches the provided JSON schema. \
-                        Error details: {}",
+                        Please correct the formatting and ensure your output exactly matches \
+                        the provided JSON schema. Error details: {}",
                         current_prompt, e
                     );
                 }
