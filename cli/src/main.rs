@@ -95,6 +95,67 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    if let Some(feedback) = &config.refine {
+        let root = fs::canonicalize(&config.path)
+            .with_context(|| format!("Path not found: {}", config.path.display()))?;
+
+        let cache_path = ".lorekeeper_cache.json";
+
+        let cached: CacheEntry<ScholarReport> = Path::new(cache_path)
+            .exists()
+            .then(|| fs::read_to_string(cache_path).ok())
+            .flatten()
+            .and_then(|data| serde_json::from_str(&data).ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!("No cached analysis found. Run lorekeeper without --refine first.")
+            })?;
+
+        let architecture = cached.metadata.ok_or_else(|| {
+            anyhow::anyhow!("Cache exists but contains no architectural analysis. Run lorekeeper without --refine first.")
+        })?;
+
+        let existing_readme = fs::read_to_string(&config.output)
+            .with_context(|| format!("Could not read existing output file: {}", config.output))?;
+
+        let all_files: Vec<String> = {
+            let (listing, _) = DiscoveryEngine::build_directory_tree(&root);
+            listing.lines().map(|l| l.to_string()).collect()
+        };
+        let gathered = DiscoveryEngine::gather_context(&root, &all_files);
+
+        let template = config
+            .template
+            .as_ref()
+            .map(|p| fs::read_to_string(p))
+            .transpose()
+            .context("Failed to read template file")?;
+
+        let ai = IntelligenceOrchestrator::new(
+            &config.scout_model,
+            &config.scholar_model,
+            &config.scribe_model,
+        )
+        .await?;
+
+        println!("Refining documentation with feedback...");
+
+        let readme = ai
+            .refine_documentation(
+                &existing_readme,
+                &architecture,
+                &gathered.context,
+                feedback,
+                template.as_deref(),
+            )
+            .await?;
+
+        fs::write(&config.output, readme)
+            .with_context(|| format!("Failed to write output to {}", config.output))?;
+
+        println!("Refinement complete. Updated {}", config.output);
+        return Ok(());
+    }
+
     println!("Searching for a codebase...");
 
     let root = fs::canonicalize(&config.path)
@@ -249,10 +310,21 @@ async fn main() -> Result<()> {
     println!("Scholar summary:");
     println!("{}", architecture.summary);
 
+    let template = config
+        .template
+        .as_ref()
+        .map(|p| fs::read_to_string(p))
+        .transpose()
+        .context("Failed to read template file")?;
+
     println!("Recording the lore...");
 
     let readme = ai
-        .generate_documentation(&architecture, &critical_gathered.context)
+        .generate_documentation(
+            &architecture,
+            &critical_gathered.context,
+            template.as_deref(),
+        )
         .await?;
 
     fs::write(&config.output, readme)

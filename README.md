@@ -7,6 +7,7 @@ The system combines static analysis (via Tree-sitter), graph theory (dependency 
 # Table of Contents
 
 - [Project Overview](#project-overview)
+- [Design Philosophy](#design-philosophy)
 - [Architecture](#architecture)
 - [Technology Stack](#technology-stack)
 - [Code Structure](#code-structure)
@@ -14,6 +15,15 @@ The system combines static analysis (via Tree-sitter), graph theory (dependency 
 - [Deployment](#deployment)
 - [Development Workflow](#development-workflow)
 - [Contributing](#contributing)
+
+# Design Philosophy
+
+Lorekeeper is built on the premise that high-quality architectural documentation should be both current and cost-effective. In an era where LLM context windows are expensive and limited, feeding an entire codebase into an AI is often inefficient and prone to "hallucinations" caused by excessive noise.
+
+Our design philosophy centers on three pillars:
+1. **Signal-to-Noise Optimization:** By using "skeletonization," we strip away implementation logic, leaving only the structural API surface. This ensures that LLMs focus on the *intent* and *structure* of the code rather than the implementation details, significantly reducing token consumption.
+2. **Context-Aware Efficiency:** We prioritize the most relevant parts of a codebase using dependency graph analysis. By identifying high-importance modules (e.g., core utilities or entry points), we provide the AI with the most impactful context first, maximizing the utility of every token spent.
+3. **Sustainable AI Usage:** By minimizing the data sent to LLMs, Lorekeeper makes it economically feasible to run frequent, automated documentation updates. This ensures that your architectural documentation stays in sync with your codebase without incurring prohibitive API costs.
 
 # Architecture
 
@@ -32,7 +42,10 @@ The CLI layer manages the `IntelligenceOrchestrator`, which implements a multi-s
 - **Scribe:** Synthesizes the findings from the previous stages into high-quality documentation or reports.
 
 ### 3. The Python FFI Layer (`python`)
-A PyO3-based wrapper that exposes the Core Engine's capabilities to the Python ecosystem, enabling data scientists and DevOps engineers to integrate Lorekeeper's analysis into existing Python-based tooling.
+A PyO3-based wrapper that exposes the Core Engine's capabilities to the Python ecosystem. By bridging Rust’s performance with Python’s flexibility, this layer allows developers to:
+- **Integrate into Data Pipelines:** Easily incorporate structural code analysis into existing Python-based CI/CD or data science workflows.
+- **Build Custom Analysis Tools:** Use Lorekeeper as a foundational library to create specialized linters, automated documentation generators, or custom repository-wide impact analysis tools.
+- **Leverage Python Ecosystem:** Combine Lorekeeper’s high-speed skeletonization with Python’s rich ecosystem of visualization and reporting libraries (e.g., `pandas`, `matplotlib`, or `networkx`) to map and document complex system architectures.
 
 # Technology Stack
 
