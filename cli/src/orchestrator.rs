@@ -13,7 +13,7 @@ pub struct ScoutReport {
 }
 
 #[derive(Deserialize, Serialize, schemars::JsonSchema, Debug, Clone)]
-pub struct ArchitectureReport {
+pub struct ScholarReport {
     pub components: Vec<String>,
     pub summary: String,
 }
@@ -21,12 +21,12 @@ pub struct ArchitectureReport {
 pub struct IntelligenceOrchestrator {
     client: Client,
     scout_model: String,
-    architect_model: String,
+    scholar_model: String,
     scribe_model: String,
 }
 
 impl IntelligenceOrchestrator {
-    pub async fn new(scout_model: &str, architect_model: &str, scribe_model: &str) -> Result<Self> {
+    pub async fn new(scout_model: &str, scholar_model: &str, scribe_model: &str) -> Result<Self> {
         let api_key = std::env::var("GEMINI_API_KEY")
             .context("GEMINI_API_KEY environment variable not set")?;
 
@@ -37,7 +37,7 @@ impl IntelligenceOrchestrator {
         Ok(Self {
             client,
             scout_model: scout_model.to_string(),
-            architect_model: architect_model.to_string(),
+            scholar_model: scholar_model.to_string(),
             scribe_model: scribe_model.to_string(),
         })
     }
@@ -88,8 +88,8 @@ Return ONLY valid JSON matching this schema:
         self.run_json_agent(&self.scout_model, prompt).await
     }
 
-    pub async fn analyze_architecture(&self, skeleton_context: &str) -> Result<ArchitectureReport> {
-        let schema = serde_json::to_string_pretty(&schema_for!(ArchitectureReport))?;
+    pub async fn analyze_architecture(&self, skeleton_context: &str) -> Result<ScholarReport> {
+        let schema = serde_json::to_string_pretty(&schema_for!(ScholarReport))?;
 
         let prompt = format!(
             r#"You are a software architecture analysis engine.
@@ -147,12 +147,12 @@ Return ONLY valid JSON matching this schema:
             skeleton_context, schema
         );
 
-        self.run_json_agent(&self.architect_model, prompt).await
+        self.run_json_agent(&self.scholar_model, prompt).await
     }
 
     pub async fn generate_documentation(
         &self,
-        architecture: &ArchitectureReport,
+        architecture: &ScholarReport,
         skeleton_context: &str,
     ) -> Result<String> {
         let prompt = format!(

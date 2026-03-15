@@ -24,7 +24,7 @@ pub struct AppConfig {
 
     #[arg(long, default_value = "gemini-3-flash-preview")]
     // #[arg(long, default_value = "gemini-3.1-flash-lite-preview")]
-    pub architect_model: String,
+    pub scholar_model: String,
 
     #[arg(long, default_value = "gemini-3-flash-preview")]
     // #[arg(long, default_value = "gemini-3.1-flash-lite-preview")]
