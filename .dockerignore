@@ -1,0 +1,9 @@
+target/
+
+.venv/
+venv/
+__pycache__/
+*.pyi
+*.py
+
+.git/
