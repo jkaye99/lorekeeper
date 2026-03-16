@@ -35,28 +35,28 @@ The system employs a trait-based plugin model for language-specific analysis, cu
 
 ```mermaid
 graph TD
-    subgraph Core Library (Rust)
+    subgraph core [Core Library - Rust]
         A[Repository Discovery] --> B(Skeletonization Engine)
         A --> C(Dependency Analysis Engine)
         C --> C1(Language Analyzers: Rust, Python)
     end
 
-    subgraph CLI Interface
+    subgraph cli [CLI Interface]
         D[Intelligence Orchestrator] --> E(Scout Agent)
         D --> F(Scholar Agent)
         D --> G(Scribe Agent)
     end
 
-    subgraph Python Interface
+    subgraph python [Python Interface]
         H[Python FFI Layer]
     end
 
     B --> D
     C --> D
     A --> D
-    H -- Binds to --> B
-    H -- Binds to --> C
-    H -- Binds to --> A
+    H -->|Binds to| B
+    H -->|Binds to| C
+    H -->|Binds to| A
 ```
 
 ## Technology Stack
