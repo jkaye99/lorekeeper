@@ -170,7 +170,7 @@ impl DependencyGraph {
 
             let mut call_stack: Vec<(usize, usize)> = vec![(start, 0)];
 
-            while let Some((v, neighbour_idx)) = call_stack.last_mut() {
+            while let Some((v, neighbor_idx)) = call_stack.last_mut() {
                 let v = *v;
 
                 if indices[v].is_none() {

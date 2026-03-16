@@ -44,7 +44,7 @@ impl IntelligenceOrchestrator {
 
     pub async fn scout_repository(
         &self,
-        skeletonized_context: &str,
+        compact_context: &str,
         dependency_ranking: &str,
     ) -> Result<ScoutReport> {
         let schema = serde_json::to_string_pretty(&schema_for!(ScoutReport))?;
@@ -52,24 +52,25 @@ impl IntelligenceOrchestrator {
         let prompt = format!(
             r#"You are a repository analysis tool.
 
-The following is the skeletonized source code of an entire codebase.
-Each file is shown with its public API — function signatures, types,
-impl blocks, and constants — with implementation bodies hidden.
+The following is a compact structural summary of an entire codebase.
+Each file is shown with its item names grouped by kind (fn, struct, enum,
+impl, trait, etc.) — signatures and bodies are omitted for brevity.
 
-You also have a dependency ranking showing which files are most imported
-by other files in the project. High import counts are a strong signal of
-architectural centrality — weight these files heavily in your selection.
+You also have a dependency ranking showing which components are most imported.
+High scores indicate architectural centrality — weight these heavily.
 
-Your task is to identify the files most critical for understanding
-the architecture of the project.
+Your task is to identify the files most critical for a deep architectural
+analysis. The analyst who follows you will receive full signatures for only
+the files you select, so choose files whose API surfaces would reveal the
+most about the system design.
 
 Selection priority:
 
-1. Files with high import counts in the dependency ranking
+1. Files with high component scores in the dependency ranking
 2. Application entrypoints (main.rs, cli.rs, app.py, etc.)
 3. Pipeline orchestrators and workflow drivers
 4. Core domain models and shared types
-5. Service modules implementing significant business logic
+5. Service modules with significant public APIs
 6. Configuration loaders
 7. Infrastructure layers with broad dependencies
 
@@ -90,11 +91,11 @@ Dependency Ranking:
 {}
 </dependency_ranking>
 
-Skeletonized Source:
+Compact File Summaries:
 
-<skeletonized_source>
+<compact_summaries>
 {}
-</skeletonized_source>
+</compact_summaries>
 
 Return ONLY valid JSON matching this schema:
 
@@ -102,7 +103,7 @@ Return ONLY valid JSON matching this schema:
 {}
 </json_schema>
 "#,
-            dependency_ranking, skeletonized_context, schema
+            dependency_ranking, compact_context, schema
         );
 
         self.run_json_agent(&self.scout_model, prompt).await
