@@ -4,9 +4,12 @@ build-backend = "maturin"
 
 [project]
 name = "lorekeeper"
-version = "0.1.1"
-requires-python = ">=3.8"
+version = "0.2.1"
+requires-python = ">=3.10"
 classifiers = [
   "Programming Language :: Rust",
   "Programming Language :: Python :: Implementation :: CPython",
 ]
+
+[tool.maturin]
+include = ["lorekeeper.pyi"]

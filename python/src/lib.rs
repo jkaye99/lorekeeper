@@ -215,13 +215,26 @@ impl PySkeleton {
         self.items.len()
     }
 
-    fn __iter__(slf: PyRef<'_, Self>, py: Python<'_>) -> PyResult<Py<PyAny>> {
-        let py_items: Vec<Py<PySkeletonItem>> = slf
-            .items
-            .iter()
-            .map(|item| Py::new(py, item.clone()))
-            .collect::<PyResult<_>>()?;
-        Ok(pyo3::types::PyList::new(py, py_items)?.into_any().into())
+    /// Supports index access and makes PySkeleton iterable via Python's
+    /// sequence protocol.
+    ///
+    /// Example:
+    ///     >>> skeleton[0]           # index access
+    ///     >>> for item in skeleton: # automatic iteration via sequence protocol
+    ///     ...     print(item.name)
+    ///     >>> # Prefer skeleton.items for list comprehensions — it's more explicit:
+    ///     >>> fns = [i for i in skeleton.items if i.kind == lorekeeper.PyItemKind.Function]
+    fn __getitem__(&self, idx: isize, py: Python<'_>) -> PyResult<Py<PySkeletonItem>> {
+        let len = self.items.len() as isize;
+        let actual = if idx < 0 { len + idx } else { idx };
+        if actual < 0 || actual >= len {
+            return Err(pyo3::exceptions::PyIndexError::new_err(format!(
+                "index {} out of range for skeleton with {} items",
+                idx,
+                self.items.len()
+            )));
+        }
+        Py::new(py, self.items[actual as usize].clone())
     }
 }
 
@@ -742,7 +755,7 @@ fn build_dependency_graph(root: &str, files: Vec<String>) -> PyDependencyGraph {
 
 // ── Module ────────────────────────────────────────────────────────────────────
 
-/// Lorekeeper — core parsing and discovery engine for evolving codebases.
+/// Lorekeeper — core parsing and discovery engine for codebases.
 ///
 /// No AI dependencies — bring your own LLM client and prompts.
 ///
