@@ -7,7 +7,7 @@ use std::fs;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use crate::skeletonizer::skeletonize;
+use crate::skeletonizer::{self, skeletonize};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct FileCacheEntry {
@@ -165,6 +165,29 @@ impl DiscoveryEngine {
     }
 
     pub fn gather_context(root: &Path, files: &[String]) -> GatherResult {
+        Self::gather_with(root, files, |skeleton, content| {
+            if skeleton.is_skeletonized() {
+                skeleton.to_prompt_string()
+            } else {
+                content.to_string()
+            }
+        })
+    }
+
+    pub fn gather_compact_context(root: &Path, files: &[String]) -> GatherResult {
+        Self::gather_with(root, files, |skeleton, _content| {
+            if skeleton.is_skeletonized() {
+                skeleton.to_compact_string()
+            } else {
+                String::new()
+            }
+        })
+    }
+
+    fn gather_with<F>(root: &Path, files: &[String], render: F) -> GatherResult
+    where
+        F: Fn(skeletonizer::Skeleton, &str) -> String + Sync,
+    {
         let results: Vec<(Option<String>, Option<(String, String)>, String)> = files
             .par_iter()
             .map(|file_path_str| {
@@ -186,14 +209,12 @@ impl DiscoveryEngine {
                 match fs::read_to_string(&final_path) {
                     Ok(content) => {
                         let body = skeletonize(&final_path, &content)
-                            .map(|s| {
-                                if s.is_skeletonized() {
-                                    s.to_prompt_string()
-                                } else {
-                                    content.clone()
-                                }
-                            })
+                            .map(|s| render(s, &content))
                             .unwrap_or_else(|_| content.clone());
+
+                        if body.trim().is_empty() {
+                            return (None, None, String::new());
+                        }
 
                         let capacity = file_path_str.len() + body.len() + 25;
                         let mut block = String::with_capacity(capacity);

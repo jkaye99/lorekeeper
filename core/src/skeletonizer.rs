@@ -211,6 +211,52 @@ impl Skeleton {
         out
     }
 
+    pub fn to_compact_string(&self) -> String {
+        if !self.is_skeletonized {
+            return format!("// [UNSUPPORTED] {}\n", self.path);
+        }
+
+        let mut by_kind: std::collections::BTreeMap<&str, Vec<&str>> =
+            std::collections::BTreeMap::new();
+
+        for item in &self.items {
+            let kind_label = match item.kind {
+                ItemKind::Function => "fn",
+                ItemKind::Struct => "struct",
+                ItemKind::Enum => "enum",
+                ItemKind::Trait => "trait",
+                ItemKind::Impl => "impl",
+                ItemKind::Const => "const",
+                ItemKind::Static => "static",
+                ItemKind::TypeAlias => "type",
+                ItemKind::Class => "class",
+            };
+            by_kind
+                .entry(kind_label)
+                .or_default()
+                .push(item.name.as_str());
+        }
+
+        let mut out = String::with_capacity(self.path.len() + 64);
+        out.push_str("// [COMPACT] ");
+        out.push_str(&self.path);
+        out.push('\n');
+
+        for (kind, names) in &by_kind {
+            let named: Vec<&str> = names.iter().copied().filter(|n| !n.is_empty()).collect();
+            if named.is_empty() {
+                continue;
+            }
+            out.push_str(&format!(
+                "//   {:<8} {}\n",
+                format!("{}:", kind),
+                named.join(", ")
+            ));
+        }
+
+        out
+    }
+
     fn empty(path: &Path, lang: SourceLanguage) -> Self {
         Self {
             path: path.to_string_lossy().to_string(),

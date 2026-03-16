@@ -9,7 +9,9 @@ use std::path::Path;
 
 use crate::config::AppConfig;
 use crate::orchestrator::{IntelligenceOrchestrator, ScholarReport};
-use lorekeeper_core::{CacheEntry, DependencyGraph, DiscoveryEngine, FileCacheEntry};
+use lorekeeper_core::{
+    CacheEntry, ComponentInfo, DependencyGraph, DiscoveryEngine, FileCacheEntry,
+};
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -55,8 +57,6 @@ async fn main() -> Result<()> {
         let (listing, _) = DiscoveryEngine::build_directory_tree(&root);
         let all_files: Vec<String> = listing.lines().map(|l| l.to_string()).collect();
         let dep_graph = DependencyGraph::build(&root, &all_files);
-
-        dbg!(&dep_graph);
 
         let inspect_rel = fs::canonicalize(inspect_path)
             .ok()
@@ -210,37 +210,48 @@ async fn main() -> Result<()> {
         listing.lines().map(|l| l.to_string()).collect()
     };
 
-    let gathered = DiscoveryEngine::gather_context(&root, &all_files);
+    let compact_gathered = DiscoveryEngine::gather_compact_context(&root, &all_files);
 
-    for (path, reason) in &gathered.failed {
+    for (path, reason) in &compact_gathered.failed {
         eprintln!("[WARN] Could not process {}: {}", path, reason);
     }
 
-    if gathered.context.trim().is_empty() {
+    if compact_gathered.context.trim().is_empty() {
         eprintln!("No file content could be gathered.");
         return Ok(());
     }
 
-    println!("  Skeletonized {} files.", gathered.processed.len());
+    println!("  Processed {} files.", compact_gathered.processed.len());
 
     println!("Building dependency graph...");
     let dep_graph = DependencyGraph::build(&root, &all_files);
-    let top_imported = dep_graph.most_imported(30);
+    let components = dep_graph.ranked_components(30);
 
-    dbg!(&dep_graph);
-    dbg!(&top_imported);
-
-    let ranking_summary = if top_imported.is_empty() {
+    let ranking_summary = if components.is_empty() {
         String::from("No intra-project imports detected.")
     } else {
-        let mut s = String::from("Files ranked by how many other project files import them:\n");
-        for (file, count) in &top_imported {
-            s.push_str(&format!("  {} — imported by {} file(s)\n", file, count));
+        let mut s = String::from(
+            "Architectural components ranked by importance (score = total_in_degree + size).\n\
+             Multi-file components are cyclic subsystems that should be selected together:\n\n",
+        );
+        for component in &components {
+            if component.size == 1 {
+                s.push_str(&format!(
+                    "  {} — score {}, imported by {} file(s)\n",
+                    component.members[0], component.score, component.total_in_degree
+                ));
+            } else {
+                s.push_str(&format!(
+                    "  [subsystem, {} files, score {}] imported by {} file(s):\n",
+                    component.size, component.score, component.total_in_degree
+                ));
+                for member in &component.members {
+                    s.push_str(&format!("    - {}\n", member));
+                }
+            }
         }
         s
     };
-
-    dbg!(&ranking_summary);
 
     let ai = IntelligenceOrchestrator::new(
         &config.scout_model,
@@ -252,7 +263,7 @@ async fn main() -> Result<()> {
     println!("The scout is reading the code...");
 
     let scout_report = ai
-        .scout_repository(&gathered.context, &ranking_summary)
+        .scout_repository(&compact_gathered.context, &ranking_summary)
         .await?;
 
     println!(
@@ -281,22 +292,37 @@ async fn main() -> Result<()> {
         .map(|f| f.trim_start_matches("./"))
         .collect();
 
-    let critical_ranking: Vec<(String, usize)> = dep_graph
-        .most_imported(scout_report.critical_files.len())
-        .into_iter()
-        .filter(|(f, _)| critical_set.contains(f.as_str()))
+    let critical_components: Vec<&ComponentInfo> = components
+        .iter()
+        .filter(|c| c.members.iter().any(|m| critical_set.contains(m.as_str())))
         .collect();
 
-    let critical_ranking_summary = if critical_ranking.is_empty() {
+    let critical_ranking_summary = if critical_components.is_empty() {
         String::from("No intra-project imports detected among critical files.")
     } else {
-        let mut s =
-            String::from("Critical files ranked by how many other critical files import them:\n");
-        for (file, count) in &critical_ranking {
-            s.push_str(&format!(
-                "  {} — imported by {} critical file(s)\n",
-                file, count
-            ));
+        let mut s = String::from("Critical file components ranked by importance:\n\n");
+        for component in &critical_components {
+            let critical_members: Vec<&String> = component
+                .members
+                .iter()
+                .filter(|m| critical_set.contains(m.as_str()))
+                .collect();
+
+            if critical_members.len() == 1 {
+                s.push_str(&format!(
+                    "  {} — score {}, imported by {} file(s)\n",
+                    critical_members[0], component.score, component.total_in_degree
+                ));
+            } else {
+                s.push_str(&format!(
+                    "  [subsystem, {} files, score {}]:\n",
+                    critical_members.len(),
+                    component.score
+                ));
+                for member in &critical_members {
+                    s.push_str(&format!("    - {}\n", member));
+                }
+            }
         }
         s
     };
