@@ -1,11 +1,11 @@
-FROM rust:1.94-slim-trixie AS builder
+FROM docker.io/library/rust:1.94-slim-trixie AS builder
 WORKDIR /app
 
 COPY . .
 
 RUN cargo build -p lorekeeper --release
 
-FROM debian:trixie-slim AS runtime
+FROM docker.io/library/debian:trixie-slim AS runtime
 WORKDIR /app
 
 RUN apt-get update && \
