@@ -38,37 +38,26 @@ Finally, Lorekeeper exposes its powerful capabilities through two primary interf
 
 ```mermaid
 graph TD
-    A[Codebase Files] --> B{Discovery Engine};
-    B --> C[File Hashes & Context];
-    B --> D{Dependency Analysis};
-    D --> E[Dependency Graph & Rankings];
-    B --> F{Skeletonizer};
-    F --> G[Code Skeletons];
+    A[Codebase Files] --> B{Discovery Engine}
+    B --> D{Dependency Analysis}
+    B --> F{Skeletonizer}
+    B --> C[File Hashes & Context]
 
-    C & E & G --> H[Intelligence Orchestrator];
-    H --> I{LLM Abstraction Layer};
-    I --> J[LLM Providers (e.g., Gemini, Ollama)];
+    D --> E[Dependency Graph & Rankings]
+    F --> G[Code Skeletons]
 
-    H --> K[CLI];
-    H --> L[Python Bindings];
-    K & L --> M[Architectural Reports & Documentation];
+    C --> H[Intelligence Orchestrator]
+    E --> H
+    G --> H
 
-    subgraph Rust Core
-        B
-        D
-        F
-    end
+    H --> I{LLM Abstraction Layer}
+    I --> J[LLM Providers]
 
-    subgraph AI Workflow
-        H
-        I
-        J
-    end
+    H --> K[CLI Interface]
+    H --> L[Python API]
 
-    subgraph Interfaces
-        K
-        L
-    end
+    K --> M[Generated Documentation]
+    L --> M
 ```
 
 # Technology Stack
