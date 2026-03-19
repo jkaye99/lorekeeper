@@ -117,6 +117,14 @@ fn py_cache() -> &'static QueryCache {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SkeletonStatus {
+    Unsupported,
+    ParseFailed,
+    NoItems,
+    Skeletonized,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ItemKind {
     // Rust
@@ -158,19 +166,20 @@ pub struct SkeletonItem {
     pub kind: ItemKind,
     pub range: (usize, usize),
     pub children: Vec<SkeletonItem>,
+    pub decorators: Vec<String>,
 }
 
 #[derive(Debug)]
 pub struct Skeleton {
     pub path: String,
     pub items: Vec<SkeletonItem>,
-    is_skeletonized: bool,
+    pub status: SkeletonStatus,
     lang: SourceLanguage,
 }
 
 impl Skeleton {
     pub fn is_skeletonized(&self) -> bool {
-        self.is_skeletonized
+        self.status == SkeletonStatus::Skeletonized
     }
 
     pub fn to_prompt_string(&self) -> String {
@@ -212,7 +221,7 @@ impl Skeleton {
     }
 
     pub fn to_compact_string(&self) -> String {
-        if !self.is_skeletonized {
+        if !self.is_skeletonized() {
             return format!("// [UNSUPPORTED] {}\n", self.path);
         }
 
@@ -257,11 +266,11 @@ impl Skeleton {
         out
     }
 
-    fn empty(path: &Path, lang: SourceLanguage) -> Self {
+    fn empty(path: &Path, lang: SourceLanguage, status: SkeletonStatus) -> Self {
         Self {
             path: path.to_string_lossy().to_string(),
             items: Vec::new(),
-            is_skeletonized: false,
+            status,
             lang,
         }
     }
@@ -273,7 +282,13 @@ pub fn skeletonize(path: &Path, content: &str) -> Result<Skeleton> {
     let cache = match extension {
         "rs" => rust_cache(),
         "py" => py_cache(),
-        _ => return Ok(Skeleton::empty(path, SourceLanguage::Unknown)),
+        _ => {
+            return Ok(Skeleton::empty(
+                path,
+                SourceLanguage::Unknown,
+                SkeletonStatus::Unsupported,
+            ));
+        }
     };
 
     let mut parser = Parser::new();
@@ -281,9 +296,16 @@ pub fn skeletonize(path: &Path, content: &str) -> Result<Skeleton> {
         .set_language(&cache.language)
         .map_err(|_| anyhow!("Tree-sitter language mismatch for .{}", extension))?;
 
-    let tree = parser
-        .parse(content, None)
-        .ok_or_else(|| anyhow!("Failed to parse file: {:?}", path))?;
+    let tree = match parser.parse(content, None) {
+        Some(t) => t,
+        None => {
+            return Ok(Skeleton::empty(
+                path,
+                cache.lang,
+                SkeletonStatus::ParseFailed,
+            ));
+        }
+    };
 
     let mut cursor = QueryCursor::new();
     cursor.set_max_start_depth(Some(1));
@@ -297,7 +319,14 @@ pub fn skeletonize(path: &Path, content: &str) -> Result<Skeleton> {
     while let Some(m) = matches.next() {
         for capture in m.captures {
             let node = capture.node;
-            let range = (node.start_byte(), node.end_byte());
+            let range = if node.kind() == "decorated_definition" {
+                match node.child_by_field_name("definition") {
+                    Some(inner) => (inner.start_byte(), inner.end_byte()),
+                    None => (node.start_byte(), node.end_byte()),
+                }
+            } else {
+                (node.start_byte(), node.end_byte())
+            };
 
             if !seen.insert(range) {
                 continue;
@@ -310,21 +339,33 @@ pub fn skeletonize(path: &Path, content: &str) -> Result<Skeleton> {
     }
 
     if items.is_empty() {
-        return Ok(Skeleton::empty(path, cache.lang));
+        return Ok(Skeleton::empty(path, cache.lang, SkeletonStatus::NoItems));
     }
 
     Ok(Skeleton {
         path: path.to_string_lossy().to_string(),
         items,
-        is_skeletonized: true,
+        status: SkeletonStatus::Skeletonized,
         lang: cache.lang,
     })
 }
 
 fn build_item(node: Node, source: &[u8], lang: SourceLanguage) -> Option<SkeletonItem> {
+    build_item_with_decorators(node, source, lang, Vec::new())
+}
+
+fn build_item_with_decorators(
+    node: Node,
+    source: &[u8],
+    lang: SourceLanguage,
+    inherited_decorators: Vec<String>,
+) -> Option<SkeletonItem> {
     if node.kind() == "decorated_definition" {
+        let mut decorators = inherited_decorators;
+        decorators.extend(extract_decorators(node, source));
+
         let inner = node.child_by_field_name("definition")?;
-        return build_item(inner, source, lang);
+        return build_item_with_decorators(inner, source, lang, decorators);
     }
 
     let kind = ItemKind::from_node_kind(node.kind());
@@ -359,6 +400,7 @@ fn build_item(node: Node, source: &[u8], lang: SourceLanguage) -> Option<Skeleto
             kind,
             range,
             children,
+            decorators: inherited_decorators,
         })
     } else {
         let signature = node_signature(node, source, lang)?;
@@ -368,8 +410,24 @@ fn build_item(node: Node, source: &[u8], lang: SourceLanguage) -> Option<Skeleto
             kind,
             range,
             children: Vec::new(),
+            decorators: inherited_decorators,
         })
     }
+}
+
+fn extract_decorators(node: Node, source: &[u8]) -> Vec<String> {
+    let mut decorators = Vec::new();
+    let mut cursor = node.walk();
+
+    for child in node.children(&mut cursor) {
+        if child.kind() == "decorator" {
+            if let Ok(text) = child.utf8_text(source) {
+                decorators.push(text.trim().to_string());
+            }
+        }
+    }
+
+    decorators
 }
 
 fn node_signature(node: Node, source: &[u8], lang: SourceLanguage) -> Option<String> {
@@ -449,19 +507,7 @@ fn find_body(node: Node) -> Option<Node> {
 }
 
 fn collapse_lines(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut first = true;
-    for line in s.lines() {
-        let trimmed = line.trim();
-        if !trimmed.is_empty() {
-            if !first {
-                out.push(' ');
-            }
-            out.push_str(trimmed);
-            first = false;
-        }
-    }
-    out
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 #[inline]
@@ -480,6 +526,7 @@ mod tests {
     fn unsupported_extension_returns_empty_unskeletonized_result() {
         let skel = skeletonize(Path::new("notes.txt"), "hello world").unwrap();
 
+        assert_eq!(skel.status, SkeletonStatus::Unsupported);
         assert!(!skel.is_skeletonized());
         assert!(skel.items.is_empty());
         assert!(skel.to_compact_string().contains("[UNSUPPORTED]"));
@@ -499,6 +546,7 @@ const LIMIT: usize = 10;
 
         let skel = skeletonize(Path::new("config.rs"), src).unwrap();
 
+        assert_eq!(skel.status, SkeletonStatus::Skeletonized);
         assert!(skel.is_skeletonized());
         assert_eq!(skel.items.len(), 3);
 
@@ -590,9 +638,10 @@ class Service:
     }
 
     #[test]
-    fn python_decorated_definition_is_currently_unwrapped() {
+    fn python_decorated_definition_preserves_decorators_without_changing_signature() {
         let src = r#"
 @login_required
+@cached(ttl=60)
 def endpoint():
     pass
 "#;
@@ -605,10 +654,38 @@ def endpoint():
         let item = &skel.items[0];
         assert!(matches!(item.kind, ItemKind::Function));
         assert_eq!(item.name, "endpoint");
+        assert_eq!(
+            item.decorators,
+            vec!["@login_required".to_string(), "@cached(ttl=60)".to_string()]
+        );
 
-        // Current behavior to preserve until we intentionally change it:
-        // decorators are not surfaced in the signature.
         assert!(!item.signature.contains("@"));
+        assert!(!skel.to_prompt_string().contains("@login_required"));
+    }
+
+    #[test]
+    fn python_decorated_class_method_preserves_child_decorators() {
+        let src = r#"
+class Service:
+    @retry(times=3)
+    def run(self):
+        pass
+"#;
+
+        let skel = skeletonize(Path::new("service.py"), src).unwrap();
+
+        assert!(skel.is_skeletonized());
+        assert_eq!(skel.items.len(), 1);
+
+        let item = &skel.items[0];
+        assert!(matches!(item.kind, ItemKind::Class));
+        assert_eq!(item.name, "Service");
+        assert_eq!(item.children.len(), 1);
+        assert_eq!(item.children[0].name, "run");
+        assert_eq!(
+            item.children[0].decorators,
+            vec!["@retry(times=3)".to_string()]
+        );
     }
 
     #[test]
@@ -699,8 +776,16 @@ impl Example {
         let skel = skeletonize(Path::new("example.rs"), src).unwrap();
         let compact = skel.to_compact_string();
 
-        // The impl item should still be present because impl name uses type field.
         assert!(compact.contains("impl:"));
         assert!(compact.contains("Example"));
+    }
+
+    #[test]
+    fn supported_file_with_no_items_reports_no_items_status() {
+        let skel = skeletonize(Path::new("empty.py"), "").unwrap();
+
+        assert_eq!(skel.status, SkeletonStatus::NoItems);
+        assert!(!skel.is_skeletonized());
+        assert!(skel.items.is_empty());
     }
 }
