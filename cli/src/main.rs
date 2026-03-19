@@ -1,13 +1,15 @@
 mod config;
+mod llm;
 mod orchestrator;
 
 use anyhow::{Context, Result};
 use clap::Parser;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 
 use crate::config::AppConfig;
+use crate::llm::LlmRuntime;
 use crate::orchestrator::{IntelligenceOrchestrator, ScholarReport};
 use lorekeeper_core::{
     CacheEntry, ComponentInfo, DependencyGraph, DiscoveryEngine, FileCacheEntry,
@@ -95,11 +97,21 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
+    let llm = LlmRuntime::from_config(&config).await?;
+    println!("Using provider {} ({})", llm.provider_key(), llm.env_hint());
+
+    let ai = IntelligenceOrchestrator::new(llm);
+
+    println!(
+        "Models: scout={}, scholar={}, scribe={}",
+        ai.scout_model(),
+        ai.scholar_model(),
+        ai.scribe_model()
+    );
+
     if let Some(feedback) = &config.refine {
         let root = fs::canonicalize(&config.path)
             .with_context(|| format!("Path not found: {}", config.path.display()))?;
-
-        let cache_path = ".lorekeeper_cache.json";
 
         let cached: CacheEntry<ScholarReport> = Path::new(cache_path)
             .exists()
@@ -111,7 +123,9 @@ async fn main() -> Result<()> {
             })?;
 
         let architecture = cached.metadata.ok_or_else(|| {
-            anyhow::anyhow!("Cache exists but contains no architectural analysis. Run lorekeeper without --refine first.")
+            anyhow::anyhow!(
+                "Cache exists but contains no architectural analysis. Run lorekeeper without --refine first."
+            )
         })?;
 
         let existing_readme = fs::read_to_string(&config.output)
@@ -126,16 +140,9 @@ async fn main() -> Result<()> {
         let template = config
             .template
             .as_ref()
-            .map(|p| fs::read_to_string(p))
+            .map(fs::read_to_string)
             .transpose()
             .context("Failed to read template file")?;
-
-        let ai = IntelligenceOrchestrator::new(
-            &config.scout_model,
-            &config.scholar_model,
-            &config.scribe_model,
-        )
-        .await?;
 
         println!("Refining documentation with feedback...");
 
@@ -253,13 +260,6 @@ async fn main() -> Result<()> {
         s
     };
 
-    let ai = IntelligenceOrchestrator::new(
-        &config.scout_model,
-        &config.scholar_model,
-        &config.scribe_model,
-    )
-    .await?;
-
     println!("The scout is reading the code...");
 
     let scout_report = ai
@@ -286,7 +286,7 @@ async fn main() -> Result<()> {
         println!("  . {}", path);
     }
 
-    let critical_set: std::collections::HashSet<&str> = scout_report
+    let critical_set: HashSet<&str> = scout_report
         .critical_files
         .iter()
         .map(|f| f.trim_start_matches("./"))
@@ -339,7 +339,7 @@ async fn main() -> Result<()> {
     let template = config
         .template
         .as_ref()
-        .map(|p| fs::read_to_string(p))
+        .map(fs::read_to_string)
         .transpose()
         .context("Failed to read template file")?;
 
