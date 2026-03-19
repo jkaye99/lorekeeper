@@ -1,9 +1,8 @@
-use anyhow::{Context, Result, anyhow};
-use rig::completion::Prompt;
-use rig::prelude::*;
-use rig_gemini_grpc::Client;
+use anyhow::{Result, anyhow};
 use schemars::schema_for;
 use serde::{Deserialize, Serialize};
+
+use crate::llm::LlmRuntime;
 
 const MAX_RETRIES: usize = 3;
 
@@ -19,27 +18,24 @@ pub struct ScholarReport {
 }
 
 pub struct IntelligenceOrchestrator {
-    client: Client,
-    scout_model: String,
-    scholar_model: String,
-    scribe_model: String,
+    llm: LlmRuntime,
 }
 
 impl IntelligenceOrchestrator {
-    pub async fn new(scout_model: &str, scholar_model: &str, scribe_model: &str) -> Result<Self> {
-        let api_key = std::env::var("GEMINI_API_KEY")
-            .context("GEMINI_API_KEY environment variable not set")?;
+    pub fn new(llm: LlmRuntime) -> Self {
+        Self { llm }
+    }
 
-        let client = Client::new(api_key)
-            .await
-            .map_err(|e| anyhow!("Failed to connect to Gemini gRPC: {}", e))?;
+    pub fn scout_model(&self) -> &str {
+        &self.llm.models().scout
+    }
 
-        Ok(Self {
-            client,
-            scout_model: scout_model.to_string(),
-            scholar_model: scholar_model.to_string(),
-            scribe_model: scribe_model.to_string(),
-        })
+    pub fn scholar_model(&self) -> &str {
+        &self.llm.models().scholar
+    }
+
+    pub fn scribe_model(&self) -> &str {
+        &self.llm.models().scribe
     }
 
     pub async fn scout_repository(
@@ -106,7 +102,7 @@ Return ONLY valid JSON matching this schema:
             dependency_ranking, compact_context, schema
         );
 
-        self.run_json_agent(&self.scout_model, prompt).await
+        self.run_json_agent(self.scout_model(), prompt).await
     }
 
     pub async fn analyze_architecture(
@@ -184,7 +180,7 @@ Return ONLY valid JSON matching this schema:
             dependency_ranking, skeleton_context, schema
         );
 
-        self.run_json_agent(&self.scholar_model, prompt).await
+        self.run_json_agent(self.scholar_model(), prompt).await
     }
 
     pub async fn generate_documentation(
@@ -257,19 +253,14 @@ Important rules:
             structure, architecture.summary, skeleton_context
         );
 
-        let agent = self
-            .client
-            .agent(&self.scribe_model)
-            .preamble(
+        self.llm
+            .complete(
+                self.scribe_model(),
                 "You are a senior software engineer writing high-quality developer documentation.",
+                &prompt,
+                Some(0.2),
             )
-            .temperature(0.2)
-            .build();
-
-        agent
-            .prompt(&prompt)
             .await
-            .context("Failed to generate documentation")
     }
 
     pub async fn refine_documentation(
@@ -326,31 +317,27 @@ Important rules:
             feedback, structure, existing_readme, architecture.summary, skeleton_context
         );
 
-        let agent = self
-            .client
-            .agent(&self.scribe_model)
-            .preamble(
+        self.llm
+            .complete(
+                self.scribe_model(),
                 "You are a senior software engineer refining high-quality developer documentation.",
+                &prompt,
+                Some(0.2),
             )
-            .temperature(0.2)
-            .build();
-
-        agent
-            .prompt(&prompt)
             .await
-            .context("Failed to refine documentation")
     }
 
     async fn run_json_agent<T>(&self, model: &str, initial_prompt: String) -> Result<T>
     where
         T: serde::de::DeserializeOwned,
     {
-        let agent = self.client.agent(model).temperature(0.1).build();
-
         let mut current_prompt = initial_prompt;
 
         for attempt in 1..=MAX_RETRIES {
-            let raw = agent.prompt(&current_prompt).await?;
+            let raw = self
+                .llm
+                .complete(model, "Return only valid JSON.", &current_prompt, Some(0.1))
+                .await?;
 
             match Self::parse_json::<T>(&raw) {
                 Ok(parsed) => return Ok(parsed),
