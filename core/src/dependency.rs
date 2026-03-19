@@ -247,3 +247,245 @@ impl DependencyGraph {
         components
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn build_includes_only_supported_language_files() {
+        let dir = tempdir().unwrap();
+
+        fs::write(dir.path().join("a.rs"), "use crate::b;\nfn a() {}").unwrap();
+        fs::write(dir.path().join("b.rs"), "fn b() {}").unwrap();
+        fs::write(dir.path().join("notes.txt"), "hello").unwrap();
+
+        let files = vec![
+            "a.rs".to_string(),
+            "b.rs".to_string(),
+            "notes.txt".to_string(),
+        ];
+
+        let graph = DependencyGraph::build(dir.path(), &files);
+
+        assert!(graph.edges.contains_key("a.rs"));
+        assert!(graph.edges.contains_key("b.rs"));
+        assert!(!graph.edges.contains_key("notes.txt"));
+    }
+
+    #[test]
+    fn rust_crate_use_is_resolved_to_local_file() {
+        let dir = tempdir().unwrap();
+
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src").join("main.rs"),
+            "use crate::util;\nfn main() {}\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("src").join("util.rs"), "pub fn run() {}\n").unwrap();
+
+        let files = vec!["src/main.rs".to_string(), "src/util.rs".to_string()];
+        let graph = DependencyGraph::build(dir.path(), &files);
+
+        assert_eq!(graph.out_degree("src/main.rs"), 1);
+        assert_eq!(graph.in_degree("src/util.rs"), 1);
+        assert_eq!(
+            graph.dependencies_of("src/main.rs"),
+            &["src/util.rs".to_string()]
+        );
+        assert_eq!(
+            graph.dependents_of("src/util.rs"),
+            vec!["src/main.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn rust_mod_item_is_treated_as_dependency_for_external_module_file() {
+        let dir = tempdir().unwrap();
+
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src").join("main.rs"),
+            "mod helper;\nfn main() {}\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("src").join("helper.rs"),
+            "pub fn run() {}\n",
+        )
+        .unwrap();
+
+        let files = vec!["src/main.rs".to_string(), "src/helper.rs".to_string()];
+        let graph = DependencyGraph::build(dir.path(), &files);
+
+        let details = graph.details.get("src/main.rs").unwrap();
+        assert!(details.raw_imports.iter().any(|i| i.path == "mod::helper"));
+        assert_eq!(
+            graph.dependencies_of("src/main.rs"),
+            &["src/helper.rs".to_string()]
+        );
+    }
+
+    #[test]
+    fn rust_inline_mod_is_not_counted_as_file_dependency() {
+        let dir = tempdir().unwrap();
+
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::write(
+            dir.path().join("src").join("main.rs"),
+            "mod helper { pub fn run() {} }\nfn main() {}\n",
+        )
+        .unwrap();
+
+        let files = vec!["src/main.rs".to_string()];
+        let graph = DependencyGraph::build(dir.path(), &files);
+
+        let details = graph.details.get("src/main.rs").unwrap();
+        assert!(details.raw_imports.is_empty());
+        assert_eq!(graph.out_degree("src/main.rs"), 0);
+    }
+
+    #[test]
+    fn python_relative_import_resolves_to_local_file() {
+        let dir = tempdir().unwrap();
+
+        fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        fs::write(
+            dir.path().join("pkg").join("app.py"),
+            "from . import models\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("pkg").join("models.py"),
+            "class Model: pass\n",
+        )
+        .unwrap();
+
+        let files = vec!["pkg/app.py".to_string(), "pkg/models.py".to_string()];
+        let graph = DependencyGraph::build(dir.path(), &files);
+        let deps = graph.dependencies_of("pkg/app.py");
+
+        assert!(deps.contains(&"pkg/models.py".to_string()));
+
+        let details = graph.details.get("pkg/app.py").unwrap();
+
+        assert!(details.raw_imports.iter().any(|i| i.path == ".models"));
+    }
+
+    #[test]
+    fn python_bare_import_is_currently_not_resolved_package_relative() {
+        let dir = tempdir().unwrap();
+
+        fs::create_dir_all(dir.path().join("pkg")).unwrap();
+        fs::write(dir.path().join("pkg").join("app.py"), "import util\n").unwrap();
+        fs::write(dir.path().join("pkg").join("util.py"), "VALUE = 1\n").unwrap();
+
+        let files = vec!["pkg/app.py".to_string(), "pkg/util.py".to_string()];
+
+        let graph = DependencyGraph::build(dir.path(), &files);
+        let deps = graph.dependencies_of("pkg/app.py");
+
+        // Current behavior: bare import does not resolve to sibling package file.
+        assert!(!deps.contains(&"pkg/util.py".to_string()));
+
+        let details = graph.details.get("pkg/app.py").unwrap();
+        assert!(details.raw_imports.iter().any(|i| i.path == "util"));
+    }
+
+    #[test]
+    fn external_imports_are_dropped_from_resolved_dependencies() {
+        let dir = tempdir().unwrap();
+
+        fs::write(
+            dir.path().join("app.py"),
+            "import requests\nimport local_mod\n",
+        )
+        .unwrap();
+        fs::write(dir.path().join("local_mod.py"), "VALUE = 1\n").unwrap();
+
+        let files = vec!["app.py".to_string(), "local_mod.py".to_string()];
+        let graph = DependencyGraph::build(dir.path(), &files);
+
+        let deps = graph.dependencies_of("app.py");
+        assert_eq!(deps, &["local_mod.py".to_string()]);
+    }
+
+    #[test]
+    fn leaf_and_isolated_files_are_reported_correctly() {
+        let dir = tempdir().unwrap();
+
+        fs::write(dir.path().join("a.py"), "import b\n").unwrap();
+        fs::write(dir.path().join("b.py"), "VALUE = 1\n").unwrap();
+        fs::write(dir.path().join("c.py"), "VALUE = 2\n").unwrap();
+
+        let files = vec!["a.py".to_string(), "b.py".to_string(), "c.py".to_string()];
+        let graph = DependencyGraph::build(dir.path(), &files);
+
+        let mut leaf = graph.leaf_files();
+        leaf.sort();
+        assert_eq!(leaf, vec!["b.py".to_string()]);
+
+        let mut isolated = graph.isolated_files();
+        isolated.sort();
+        assert_eq!(isolated, vec!["c.py".to_string()]);
+    }
+
+    #[test]
+    fn strongly_connected_components_detects_cycle() {
+        let dir = tempdir().unwrap();
+
+        fs::write(dir.path().join("x.py"), "import y\n").unwrap();
+        fs::write(dir.path().join("y.py"), "import x\n").unwrap();
+        fs::write(dir.path().join("z.py"), "VALUE = 1\n").unwrap();
+
+        let files = vec!["x.py".to_string(), "y.py".to_string(), "z.py".to_string()];
+        let graph = DependencyGraph::build(dir.path(), &files);
+
+        let mut sccs = graph.strongly_connected_components();
+        for scc in &mut sccs {
+            scc.sort();
+        }
+        sccs.sort();
+
+        assert!(sccs.contains(&vec!["x.py".to_string(), "y.py".to_string()]));
+        assert!(sccs.contains(&vec!["z.py".to_string()]));
+    }
+
+    #[test]
+    fn ranked_components_orders_by_score_descending() {
+        let dir = tempdir().unwrap();
+
+        fs::write(dir.path().join("a.py"), "import b\nimport c\n").unwrap();
+        fs::write(dir.path().join("b.py"), "VALUE = 1\n").unwrap();
+        fs::write(dir.path().join("c.py"), "VALUE = 2\n").unwrap();
+
+        let files = vec!["a.py".to_string(), "b.py".to_string(), "c.py".to_string()];
+        let graph = DependencyGraph::build(dir.path(), &files);
+
+        let ranked = graph.ranked_components(10);
+
+        assert!(!ranked.is_empty());
+        for window in ranked.windows(2) {
+            assert!(window[0].score >= window[1].score);
+        }
+    }
+
+    #[test]
+    fn path_normalization_accepts_leading_dot_slash_for_queries() {
+        let dir = tempdir().unwrap();
+
+        fs::write(dir.path().join("a.py"), "import b\n").unwrap();
+        fs::write(dir.path().join("b.py"), "VALUE = 1\n").unwrap();
+
+        let files = vec!["./a.py".to_string(), "./b.py".to_string()];
+        let graph = DependencyGraph::build(dir.path(), &files);
+
+        assert_eq!(graph.out_degree("./a.py"), 1);
+        assert_eq!(graph.in_degree("./b.py"), 1);
+        assert_eq!(graph.dependencies_of("./a.py"), &["b.py".to_string()]);
+        assert_eq!(graph.dependents_of("./b.py"), vec!["a.py".to_string()]);
+    }
+}
