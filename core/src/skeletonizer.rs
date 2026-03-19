@@ -470,3 +470,237 @@ fn collapse_and_format(sig: &str, suffix: &str) -> String {
     collapsed.push_str(suffix);
     collapsed
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn unsupported_extension_returns_empty_unskeletonized_result() {
+        let skel = skeletonize(Path::new("notes.txt"), "hello world").unwrap();
+
+        assert!(!skel.is_skeletonized());
+        assert!(skel.items.is_empty());
+        assert!(skel.to_compact_string().contains("[UNSUPPORTED]"));
+    }
+
+    #[test]
+    fn rust_top_level_items_are_extracted_in_source_order() {
+        let src = r#"
+pub struct Config {
+    value: i32,
+}
+
+fn helper() {}
+
+const LIMIT: usize = 10;
+"#;
+
+        let skel = skeletonize(Path::new("config.rs"), src).unwrap();
+
+        assert!(skel.is_skeletonized());
+        assert_eq!(skel.items.len(), 3);
+
+        assert_eq!(skel.items[0].name, "Config");
+        assert_eq!(skel.items[1].name, "helper");
+        assert_eq!(skel.items[2].name, "LIMIT");
+
+        assert!(matches!(skel.items[0].kind, ItemKind::Struct));
+        assert!(matches!(skel.items[1].kind, ItemKind::Function));
+        assert!(matches!(skel.items[2].kind, ItemKind::Const));
+    }
+
+    #[test]
+    fn rust_impl_collects_child_methods() {
+        let src = r#"
+impl Config {
+    pub fn new() -> Self {
+        Self {}
+    }
+
+    fn validate(&self) -> bool {
+        true
+    }
+}
+"#;
+
+        let skel = skeletonize(Path::new("config.rs"), src).unwrap();
+
+        assert!(skel.is_skeletonized());
+        assert_eq!(skel.items.len(), 1);
+
+        let item = &skel.items[0];
+        assert!(matches!(item.kind, ItemKind::Impl));
+        assert_eq!(item.name, "Config");
+        assert_eq!(item.children.len(), 2);
+
+        let child_names: Vec<_> = item.children.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(child_names, vec!["new", "validate"]);
+
+        let child_sigs: Vec<_> = item.children.iter().map(|c| c.signature.as_str()).collect();
+        assert!(child_sigs.iter().any(|s| s.contains("fn new")));
+        assert!(child_sigs.iter().any(|s| s.contains("fn validate")));
+    }
+
+    #[test]
+    fn rust_trait_collects_child_methods() {
+        let src = r#"
+pub trait Runner {
+    fn run(&self);
+    fn stop(&self);
+}
+"#;
+
+        let skel = skeletonize(Path::new("runner.rs"), src).unwrap();
+
+        assert!(skel.is_skeletonized());
+        assert_eq!(skel.items.len(), 1);
+
+        let item = &skel.items[0];
+        assert!(matches!(item.kind, ItemKind::Trait));
+        assert_eq!(item.name, "Runner");
+        assert_eq!(item.children.len(), 2);
+        assert_eq!(item.children[0].name, "run");
+        assert_eq!(item.children[1].name, "stop");
+    }
+
+    #[test]
+    fn python_class_collects_method_children() {
+        let src = r#"
+class Service:
+    def run(self):
+        pass
+
+    def stop(self):
+        pass
+"#;
+
+        let skel = skeletonize(Path::new("service.py"), src).unwrap();
+
+        assert!(skel.is_skeletonized());
+        assert_eq!(skel.items.len(), 1);
+
+        let item = &skel.items[0];
+        assert!(matches!(item.kind, ItemKind::Class));
+        assert_eq!(item.name, "Service");
+        assert_eq!(item.children.len(), 2);
+        assert_eq!(item.children[0].name, "run");
+        assert_eq!(item.children[1].name, "stop");
+    }
+
+    #[test]
+    fn python_decorated_definition_is_currently_unwrapped() {
+        let src = r#"
+@login_required
+def endpoint():
+    pass
+"#;
+
+        let skel = skeletonize(Path::new("api.py"), src).unwrap();
+
+        assert!(skel.is_skeletonized());
+        assert_eq!(skel.items.len(), 1);
+
+        let item = &skel.items[0];
+        assert!(matches!(item.kind, ItemKind::Function));
+        assert_eq!(item.name, "endpoint");
+
+        // Current behavior to preserve until we intentionally change it:
+        // decorators are not surfaced in the signature.
+        assert!(!item.signature.contains("@"));
+    }
+
+    #[test]
+    fn python_docstring_first_line_is_included_in_function_signature() {
+        let src = r#"
+def compute():
+    """Compute the current value.
+
+    Extra detail that should not appear in the snippet.
+    """
+    return 1
+"#;
+
+        let skel = skeletonize(Path::new("compute.py"), src).unwrap();
+
+        assert!(skel.is_skeletonized());
+        assert_eq!(skel.items.len(), 1);
+
+        let sig = &skel.items[0].signature;
+        assert!(sig.contains("def compute()"));
+        assert!(sig.contains("\"\"\"Compute the current value...\"\"\""));
+        assert!(sig.contains("..."));
+    }
+
+    #[test]
+    fn python_docstring_is_not_added_when_first_statement_is_not_string() {
+        let src = r#"
+def compute():
+    x = 1
+    """not a docstring"""
+    return x
+"#;
+
+        let skel = skeletonize(Path::new("compute.py"), src).unwrap();
+
+        assert!(skel.is_skeletonized());
+        assert_eq!(skel.items.len(), 1);
+
+        let sig = &skel.items[0].signature;
+        assert!(sig.contains("def compute()"));
+        assert!(!sig.contains("not a docstring"));
+    }
+
+    #[test]
+    fn compact_output_groups_named_items_by_kind() {
+        let src = r#"
+class Service:
+    pass
+
+def helper():
+    pass
+"#;
+
+        let skel = skeletonize(Path::new("service.py"), src).unwrap();
+        let compact = skel.to_compact_string();
+
+        assert!(compact.contains("[COMPACT] service.py"));
+        assert!(compact.contains("class:"));
+        assert!(compact.contains("Service"));
+        assert!(compact.contains("fn:"));
+        assert!(compact.contains("helper"));
+    }
+
+    #[test]
+    fn prompt_output_renders_container_children() {
+        let src = r#"
+class Service:
+    def run(self):
+        pass
+"#;
+
+        let skel = skeletonize(Path::new("service.py"), src).unwrap();
+        let prompt = skel.to_prompt_string();
+
+        assert!(prompt.contains("[SKETCH] Architectural skeleton of service.py"));
+        assert!(prompt.contains("class Service"));
+        assert!(prompt.contains("def run"));
+    }
+
+    #[test]
+    fn items_with_no_name_are_excluded_from_compact_listing() {
+        let src = r#"
+impl Example {
+    fn a(&self) {}
+}
+"#;
+
+        let skel = skeletonize(Path::new("example.rs"), src).unwrap();
+        let compact = skel.to_compact_string();
+
+        // The impl item should still be present because impl name uses type field.
+        assert!(compact.contains("impl:"));
+        assert!(compact.contains("Example"));
+    }
+}

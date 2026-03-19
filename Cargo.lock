@@ -1161,6 +1161,7 @@ dependencies = [
  "ignore",
  "rayon",
  "serde",
+ "tempfile",
  "tree-sitter",
  "tree-sitter-python",
  "tree-sitter-rust",

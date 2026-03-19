@@ -256,3 +256,209 @@ impl DiscoveryEngine {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::fs;
+    use std::thread;
+    use std::time::Duration;
+    use tempfile::tempdir;
+
+    #[test]
+    fn diff_file_hashes_classifies_changed_deleted_and_unchanged() {
+        let mut current = HashMap::new();
+        current.insert(
+            "a.rs".to_string(),
+            FileCacheEntry {
+                hash: "hash-a-new".to_string(),
+                mtime: 2,
+            },
+        );
+        current.insert(
+            "b.rs".to_string(),
+            FileCacheEntry {
+                hash: "hash-b".to_string(),
+                mtime: 2,
+            },
+        );
+
+        let mut cached = HashMap::new();
+        cached.insert(
+            "a.rs".to_string(),
+            FileCacheEntry {
+                hash: "hash-a-old".to_string(),
+                mtime: 1,
+            },
+        );
+        cached.insert(
+            "b.rs".to_string(),
+            FileCacheEntry {
+                hash: "hash-b".to_string(),
+                mtime: 1,
+            },
+        );
+        cached.insert(
+            "c.rs".to_string(),
+            FileCacheEntry {
+                hash: "hash-c".to_string(),
+                mtime: 1,
+            },
+        );
+
+        let diff = DiscoveryEngine::diff_file_hashes(&current, &cached);
+
+        assert!(diff.changed.contains(&"a.rs".to_string()));
+        assert!(diff.unchanged.contains(&"b.rs".to_string()));
+        assert!(diff.deleted.contains(&"c.rs".to_string()));
+        assert!(diff.has_changes());
+    }
+
+    #[test]
+    fn build_directory_tree_returns_sorted_relative_paths_with_prefix() {
+        let dir = tempdir().unwrap();
+
+        fs::write(dir.path().join("b.rs"), "fn b() {}").unwrap();
+        fs::create_dir_all(dir.path().join("nested")).unwrap();
+        fs::write(dir.path().join("nested").join("a.py"), "def a(): pass").unwrap();
+
+        let (tree, count) = DiscoveryEngine::build_directory_tree(dir.path());
+
+        assert_eq!(count, 2);
+
+        let lines: Vec<_> = tree.lines().collect();
+        assert_eq!(lines, vec!["./b.rs", "./nested/a.py"]);
+    }
+
+    #[test]
+    fn build_directory_tree_respects_gitignore() {
+        let dir = tempdir().unwrap();
+
+        std::fs::create_dir(dir.path().join(".git")).unwrap();
+
+        fs::write(dir.path().join(".gitignore"), "ignored.rs").unwrap();
+        fs::write(dir.path().join("ignored.rs"), "fn ignored() {}").unwrap();
+        fs::write(dir.path().join("visible.rs"), "fn visible() {}").unwrap();
+
+        let (tree, _count) = DiscoveryEngine::build_directory_tree(dir.path());
+
+        assert!(tree.contains("visible.rs"));
+        assert!(!tree.contains("ignored.rs"));
+    }
+
+    #[test]
+    fn compute_file_hashes_returns_entries_and_stable_project_hash_without_changes() {
+        let dir = tempdir().unwrap();
+
+        fs::write(dir.path().join("a.rs"), "fn a() {}").unwrap();
+        fs::write(dir.path().join("b.py"), "def b(): pass").unwrap();
+
+        let cached = HashMap::new();
+        let (project_hash_1, hashes_1) =
+            DiscoveryEngine::compute_file_hashes(dir.path(), &cached).unwrap();
+        let (project_hash_2, hashes_2) =
+            DiscoveryEngine::compute_file_hashes(dir.path(), &hashes_1).unwrap();
+
+        assert_eq!(hashes_1.len(), 2);
+        assert_eq!(hashes_2.len(), 2);
+        assert_eq!(project_hash_1, project_hash_2);
+
+        for (path, entry) in &hashes_1 {
+            assert_eq!(hashes_2.get(path).unwrap().hash, entry.hash);
+        }
+    }
+
+    #[test]
+    fn compute_file_hashes_detects_content_change() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("a.rs");
+
+        fs::write(&path, "fn a() {}").unwrap();
+        let cached = HashMap::new();
+        let (_project_hash_1, hashes_1) =
+            DiscoveryEngine::compute_file_hashes(dir.path(), &cached).unwrap();
+
+        // Ensure mtime granularity ticks on filesystems with 1-second precision.
+        thread::sleep(Duration::from_secs(1));
+        fs::write(&path, "fn a() { println!(\"hi\"); }").unwrap();
+
+        let (_project_hash_2, hashes_2) =
+            DiscoveryEngine::compute_file_hashes(dir.path(), &hashes_1).unwrap();
+        let diff = DiscoveryEngine::diff_file_hashes(&hashes_2, &hashes_1);
+
+        assert!(diff.changed.contains(&"a.rs".to_string()));
+    }
+
+    #[test]
+    fn gather_context_uses_skeleton_for_supported_files_and_raw_text_for_unsupported() {
+        let dir = tempdir().unwrap();
+
+        fs::write(dir.path().join("service.py"), "def run():\n    pass\n").unwrap();
+
+        fs::write(
+            dir.path().join("notes.txt"),
+            "plain text body\nsecond line\n",
+        )
+        .unwrap();
+
+        let files = vec!["service.py".to_string(), "notes.txt".to_string()];
+        let result = DiscoveryEngine::gather_context(dir.path(), &files);
+
+        assert_eq!(result.failed.len(), 0);
+        assert_eq!(result.processed.len(), 2);
+
+        assert!(result.context.contains("--- FILE: service.py ---"));
+        assert!(
+            result
+                .context
+                .contains("[SKETCH] Architectural skeleton of")
+        );
+
+        assert!(result.context.contains("--- FILE: notes.txt ---"));
+        assert!(result.context.contains("plain text body"));
+    }
+
+    #[test]
+    fn gather_compact_context_omits_unsupported_files() {
+        let dir = tempdir().unwrap();
+
+        fs::write(dir.path().join("service.py"), "def run():\n    pass\n").unwrap();
+
+        fs::write(dir.path().join("notes.txt"), "plain text body\n").unwrap();
+
+        let files = vec!["service.py".to_string(), "notes.txt".to_string()];
+        let result = DiscoveryEngine::gather_compact_context(dir.path(), &files);
+
+        assert_eq!(result.failed.len(), 0);
+        assert_eq!(result.processed, vec!["service.py".to_string()]);
+        assert!(result.context.contains("--- FILE: service.py ---"));
+        assert!(result.context.contains("[COMPACT]"));
+        assert!(!result.context.contains("notes.txt"));
+        assert!(!result.context.contains("plain text body"));
+    }
+
+    #[test]
+    fn gather_context_reports_missing_files_as_failures() {
+        let dir = tempdir().unwrap();
+
+        let files = vec!["missing.py".to_string()];
+        let result = DiscoveryEngine::gather_context(dir.path(), &files);
+
+        assert!(result.processed.is_empty());
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].0, "missing.py");
+    }
+
+    #[test]
+    fn gather_context_blocks_path_traversal() {
+        let dir = tempdir().unwrap();
+
+        let files = vec!["../outside.py".to_string()];
+        let result = DiscoveryEngine::gather_context(dir.path(), &files);
+
+        assert!(result.processed.is_empty());
+        assert_eq!(result.failed.len(), 1);
+        assert_eq!(result.failed[0].0, "../outside.py");
+    }
+}
