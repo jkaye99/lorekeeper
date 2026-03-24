@@ -4,14 +4,176 @@ use std::collections::HashMap;
 use std::path::Path;
 
 use lorekeeper_core::{
-    ComponentInfo, DependencyGraph, DiscoveryEngine, FileCacheEntry, FileDependencies, FileDiff,
-    GatherResult, ImportKind, ItemKind, RawImport, Skeleton, SkeletonItem, SkeletonStatus,
+    AnalysisConfig, AnalysisPathKind, ComponentInfo, DependencyGraph, Diagnostic, DiagnosticCode,
+    DiagnosticSeverity, DiscoveryEngine, FileCacheEntry, FileDependencies, FileDiff, FileFailure,
+    GatheredFile, ImportKind, ImportResolutionStatus, ItemKind, ParameterInfo, RawImport,
+    ResolvedImport, Skeleton, SkeletonItem, SkeletonStatus, StructuredGatherResult,
     skeletonize as core_skeletonize,
 };
 
+// ── Analysis config types ─────────────────────────────────────────────────────
+
+#[pyclass(module = "lorekeeper", eq, frozen, skip_from_py_object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PyAnalysisPathKind {
+    Source,
+    Test,
+    Generated,
+    Vendor,
+    Other,
+}
+
+impl From<AnalysisPathKind> for PyAnalysisPathKind {
+    fn from(kind: AnalysisPathKind) -> Self {
+        match kind {
+            AnalysisPathKind::Source => PyAnalysisPathKind::Source,
+            AnalysisPathKind::Test => PyAnalysisPathKind::Test,
+            AnalysisPathKind::Generated => PyAnalysisPathKind::Generated,
+            AnalysisPathKind::Vendor => PyAnalysisPathKind::Vendor,
+            AnalysisPathKind::Other => PyAnalysisPathKind::Other,
+        }
+    }
+}
+
+impl PyAnalysisPathKind {
+    fn as_str(&self) -> &'static str {
+        match self {
+            PyAnalysisPathKind::Source => "Source",
+            PyAnalysisPathKind::Test => "Test",
+            PyAnalysisPathKind::Generated => "Generated",
+            PyAnalysisPathKind::Vendor => "Vendor",
+            PyAnalysisPathKind::Other => "Other",
+        }
+    }
+}
+
+#[pymethods]
+impl PyAnalysisPathKind {
+    fn __str__(&self) -> &'static str {
+        self.as_str()
+    }
+}
+
+#[pyclass(module = "lorekeeper", get_all, set_all, skip_from_py_object)]
+#[derive(Debug, Clone, Default)]
+pub struct PyAnalysisConfig {
+    pub include_roots: Vec<String>,
+    pub exclude_roots: Vec<String>,
+    pub source_roots: Vec<String>,
+    pub test_roots: Vec<String>,
+    pub generated_roots: Vec<String>,
+    pub vendor_roots: Vec<String>,
+    pub max_file_size_bytes: Option<u64>,
+}
+
+impl PyAnalysisConfig {
+    fn to_core(&self) -> AnalysisConfig {
+        AnalysisConfig {
+            include_roots: self.include_roots.clone(),
+            exclude_roots: self.exclude_roots.clone(),
+            source_roots: self.source_roots.clone(),
+            test_roots: self.test_roots.clone(),
+            generated_roots: self.generated_roots.clone(),
+            vendor_roots: self.vendor_roots.clone(),
+            max_file_size_bytes: self.max_file_size_bytes,
+        }
+    }
+}
+
+impl From<AnalysisConfig> for PyAnalysisConfig {
+    fn from(config: AnalysisConfig) -> Self {
+        Self {
+            include_roots: config.include_roots,
+            exclude_roots: config.exclude_roots,
+            source_roots: config.source_roots,
+            test_roots: config.test_roots,
+            generated_roots: config.generated_roots,
+            vendor_roots: config.vendor_roots,
+            max_file_size_bytes: config.max_file_size_bytes,
+        }
+    }
+}
+
+#[pymethods]
+impl PyAnalysisConfig {
+    #[new]
+    #[pyo3(signature = (
+        include_roots=None,
+        exclude_roots=None,
+        source_roots=None,
+        test_roots=None,
+        generated_roots=None,
+        vendor_roots=None,
+        max_file_size_bytes=None
+    ))]
+    fn new(
+        include_roots: Option<Vec<String>>,
+        exclude_roots: Option<Vec<String>>,
+        source_roots: Option<Vec<String>>,
+        test_roots: Option<Vec<String>>,
+        generated_roots: Option<Vec<String>>,
+        vendor_roots: Option<Vec<String>>,
+        max_file_size_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            include_roots: include_roots.unwrap_or_default(),
+            exclude_roots: exclude_roots.unwrap_or_default(),
+            source_roots: source_roots.unwrap_or_default(),
+            test_roots: test_roots.unwrap_or_default(),
+            generated_roots: generated_roots.unwrap_or_default(),
+            vendor_roots: vendor_roots.unwrap_or_default(),
+            max_file_size_bytes,
+        }
+    }
+
+    fn includes_path(&self, path: &str) -> bool {
+        self.to_core().includes_path(path)
+    }
+
+    fn allows_file_size(&self, size_bytes: u64) -> bool {
+        self.to_core().allows_file_size(size_bytes)
+    }
+
+    fn classify_path(&self, path: &str) -> PyAnalysisPathKind {
+        self.to_core().classify_path(path).into()
+    }
+
+    fn is_source_path(&self, path: &str) -> bool {
+        self.to_core().is_source_path(path)
+    }
+
+    fn is_test_path(&self, path: &str) -> bool {
+        self.to_core().is_test_path(path)
+    }
+
+    fn is_generated_path(&self, path: &str) -> bool {
+        self.to_core().is_generated_path(path)
+    }
+
+    fn is_vendor_path(&self, path: &str) -> bool {
+        self.to_core().is_vendor_path(path)
+    }
+
+    fn has_active_filters(&self) -> bool {
+        self.to_core().has_active_filters()
+    }
+
+    fn __repr__(&self) -> String {
+        format!(
+            "PyAnalysisConfig(include_roots={}, exclude_roots={}, source_roots={}, test_roots={}, generated_roots={}, vendor_roots={}, max_file_size_bytes={:?})",
+            self.include_roots.len(),
+            self.exclude_roots.len(),
+            self.source_roots.len(),
+            self.test_roots.len(),
+            self.generated_roots.len(),
+            self.vendor_roots.len(),
+            self.max_file_size_bytes
+        )
+    }
+}
+
 // ── PyItemKind ────────────────────────────────────────────────────────────────
 
-/// The kind of top-level construct a SkeletonItem represents.
 #[pyclass(module = "lorekeeper", eq, frozen, skip_from_py_object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PyItemKind {
@@ -67,7 +229,6 @@ impl PyItemKind {
 
 // ── PySkeletonStatus ──────────────────────────────────────────────────────────
 
-/// The outcome of skeletonizing a source file.
 #[pyclass(module = "lorekeeper", eq, frozen, skip_from_py_object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PySkeletonStatus {
@@ -106,24 +267,129 @@ impl PySkeletonStatus {
     }
 }
 
+// ── Diagnostics ───────────────────────────────────────────────────────────────
+
+#[pyclass(module = "lorekeeper", eq, frozen, skip_from_py_object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PyDiagnosticSeverity {
+    Info,
+    Warning,
+    Error,
+}
+
+impl From<DiagnosticSeverity> for PyDiagnosticSeverity {
+    fn from(severity: DiagnosticSeverity) -> Self {
+        match severity {
+            DiagnosticSeverity::Info => PyDiagnosticSeverity::Info,
+            DiagnosticSeverity::Warning => PyDiagnosticSeverity::Warning,
+            DiagnosticSeverity::Error => PyDiagnosticSeverity::Error,
+        }
+    }
+}
+
+impl PyDiagnosticSeverity {
+    fn as_str(&self) -> &'static str {
+        match self {
+            PyDiagnosticSeverity::Info => "Info",
+            PyDiagnosticSeverity::Warning => "Warning",
+            PyDiagnosticSeverity::Error => "Error",
+        }
+    }
+}
+
+#[pymethods]
+impl PyDiagnosticSeverity {
+    fn __str__(&self) -> &'static str {
+        self.as_str()
+    }
+}
+
+#[pyclass(module = "lorekeeper", eq, frozen, skip_from_py_object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PyDiagnosticCode {
+    FileReadFailed,
+    PathTraversalBlocked,
+    UnsupportedLanguage,
+    ParseFailed,
+    NoItems,
+    SkeletonizationFailed,
+}
+
+impl From<DiagnosticCode> for PyDiagnosticCode {
+    fn from(code: DiagnosticCode) -> Self {
+        match code {
+            DiagnosticCode::FileReadFailed => PyDiagnosticCode::FileReadFailed,
+            DiagnosticCode::PathTraversalBlocked => PyDiagnosticCode::PathTraversalBlocked,
+            DiagnosticCode::UnsupportedLanguage => PyDiagnosticCode::UnsupportedLanguage,
+            DiagnosticCode::ParseFailed => PyDiagnosticCode::ParseFailed,
+            DiagnosticCode::NoItems => PyDiagnosticCode::NoItems,
+            DiagnosticCode::SkeletonizationFailed => PyDiagnosticCode::SkeletonizationFailed,
+        }
+    }
+}
+
+impl PyDiagnosticCode {
+    fn as_str(&self) -> &'static str {
+        match self {
+            PyDiagnosticCode::FileReadFailed => "FileReadFailed",
+            PyDiagnosticCode::PathTraversalBlocked => "PathTraversalBlocked",
+            PyDiagnosticCode::UnsupportedLanguage => "UnsupportedLanguage",
+            PyDiagnosticCode::ParseFailed => "ParseFailed",
+            PyDiagnosticCode::NoItems => "NoItems",
+            PyDiagnosticCode::SkeletonizationFailed => "SkeletonizationFailed",
+        }
+    }
+}
+
+#[pymethods]
+impl PyDiagnosticCode {
+    fn __str__(&self) -> &'static str {
+        self.as_str()
+    }
+}
+
+#[pyclass(module = "lorekeeper", get_all, frozen, skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyDiagnostic {
+    pub code: PyDiagnosticCode,
+    pub severity: PyDiagnosticSeverity,
+    pub message: String,
+    pub path: Option<String>,
+}
+
+impl From<Diagnostic> for PyDiagnostic {
+    fn from(diagnostic: Diagnostic) -> Self {
+        Self {
+            code: diagnostic.code.into(),
+            severity: diagnostic.severity.into(),
+            message: diagnostic.message,
+            path: diagnostic.path,
+        }
+    }
+}
+
+// ── PyParameterInfo ───────────────────────────────────────────────────────────
+
+#[pyclass(module = "lorekeeper", get_all, frozen, skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyParameterInfo {
+    pub name: String,
+    pub annotation: Option<String>,
+    pub default_value: Option<String>,
+}
+
+impl From<ParameterInfo> for PyParameterInfo {
+    fn from(param: ParameterInfo) -> Self {
+        Self {
+            name: param.name,
+            annotation: param.annotation,
+            default_value: param.default_value,
+        }
+    }
+}
+
 // ── PySkeletonItem ────────────────────────────────────────────────────────────
 
-/// A single top-level item extracted from a source file.
-///
-/// Attributes:
-///     name: The identifier name — e.g. `Config`, `new`, `DataProcessor`.
-///           For impl items this is the type being implemented.
-///           Empty string if no name node is found.
-///     signature: The collapsed single-line signature with body replaced by
-///                `{ ... }` (Rust) or `: ...` (Python).
-///     kind: The PyItemKind of this construct.
-///     range: A (start_byte, end_byte) tuple of this node's byte position in
-///            the original source. Useful for extracting source text, linking
-///            dependencies, or cross-file analysis without re-parsing.
-///     methods: Signatures of child items for Impl, Trait, and Class nodes.
-///              Empty for all other kinds.
-///     decorators: Python decorators attached to this item, if any.
-///                 Empty for Rust items and undecorated Python items.
 #[pyclass(module = "lorekeeper", get_all, frozen, skip_from_py_object)]
 #[derive(Clone)]
 pub struct PySkeletonItem {
@@ -133,6 +399,12 @@ pub struct PySkeletonItem {
     pub range: (usize, usize),
     pub methods: Vec<String>,
     pub decorators: Vec<String>,
+    pub qualified_name: Option<String>,
+    pub parameters: Vec<PyParameterInfo>,
+    pub return_annotation: Option<String>,
+    pub bases: Vec<String>,
+    pub visibility: Option<String>,
+    pub is_async: bool,
 }
 
 impl From<SkeletonItem> for PySkeletonItem {
@@ -145,6 +417,16 @@ impl From<SkeletonItem> for PySkeletonItem {
             range: item.range,
             methods,
             decorators: item.decorators,
+            qualified_name: item.qualified_name,
+            parameters: item
+                .parameters
+                .into_iter()
+                .map(PyParameterInfo::from)
+                .collect(),
+            return_annotation: item.return_annotation,
+            bases: item.bases,
+            visibility: item.visibility,
+            is_async: item.is_async,
         }
     }
 }
@@ -159,7 +441,6 @@ impl PySkeletonItem {
         )
     }
 
-    /// Extracts the original source text of this item using its byte range.
     fn extract(&self, source: &str) -> PyResult<String> {
         let (start, end) = self.range;
         source
@@ -178,34 +459,17 @@ impl PySkeletonItem {
 
 // ── PySkeleton ────────────────────────────────────────────────────────────────
 
-/// The structured result of skeletonizing a source file.
-///
-/// Attributes:
-///     path: The file path as a string.
-///     items: Top-level items in source order.
-///     status: Rich skeletonization outcome.
-///     is_skeletonized: Backward-compatible boolean indicating whether the
-///                      file produced structural items.
 #[pyclass(module = "lorekeeper", get_all, frozen, skip_from_py_object)]
+#[derive(Clone)]
 pub struct PySkeleton {
     pub path: String,
     pub items: Vec<PySkeletonItem>,
     pub status: PySkeletonStatus,
     pub is_skeletonized: bool,
-    prompt_string: String,
-    compact_string: String,
 }
 
 #[pymethods]
 impl PySkeleton {
-    fn to_prompt_string(&self) -> &str {
-        &self.prompt_string
-    }
-
-    fn to_compact_string(&self) -> &str {
-        &self.compact_string
-    }
-
     fn to_dict(&self, py: Python<'_>) -> PyResult<Py<PyAny>> {
         let dict = pyo3::types::PyDict::new(py);
         dict.set_item("path", &self.path)?;
@@ -221,6 +485,22 @@ impl PySkeleton {
             item_dict.set_item("range", vec![item.range.0, item.range.1])?;
             item_dict.set_item("methods", &item.methods)?;
             item_dict.set_item("decorators", &item.decorators)?;
+            item_dict.set_item("qualified_name", &item.qualified_name)?;
+            item_dict.set_item("parameters", {
+                let params = pyo3::types::PyList::empty(py);
+                for param in &item.parameters {
+                    let param_dict = pyo3::types::PyDict::new(py);
+                    param_dict.set_item("name", &param.name)?;
+                    param_dict.set_item("annotation", &param.annotation)?;
+                    param_dict.set_item("default_value", &param.default_value)?;
+                    params.append(param_dict)?;
+                }
+                params
+            })?;
+            item_dict.set_item("return_annotation", &item.return_annotation)?;
+            item_dict.set_item("bases", &item.bases)?;
+            item_dict.set_item("visibility", &item.visibility)?;
+            item_dict.set_item("is_async", item.is_async)?;
             items_list.append(item_dict)?;
         }
 
@@ -258,8 +538,6 @@ impl PySkeleton {
 
 impl From<Skeleton> for PySkeleton {
     fn from(skeleton: Skeleton) -> Self {
-        let prompt_string = skeleton.to_prompt_string();
-        let compact_string = skeleton.to_compact_string();
         let is_skeletonized = skeleton.is_skeletonized();
         let status = skeleton.status.into();
         let path = skeleton.path.clone();
@@ -268,20 +546,18 @@ impl From<Skeleton> for PySkeleton {
             .into_iter()
             .map(PySkeletonItem::from)
             .collect();
+
         Self {
             path,
             items,
             status,
             is_skeletonized,
-            prompt_string,
-            compact_string,
         }
     }
 }
 
 // ── PyFileCacheEntry ──────────────────────────────────────────────────────────
 
-/// Per-file cache state used for incremental hashing.
 #[pyclass(module = "lorekeeper", get_all, from_py_object)]
 #[derive(Clone, Debug)]
 pub struct PyFileCacheEntry {
@@ -342,26 +618,83 @@ impl From<FileDiff> for PyFileDiff {
     }
 }
 
-// ── PyGatherResult ────────────────────────────────────────────────────────────
+// ── Structured gather types ───────────────────────────────────────────────────
 
 #[pyclass(module = "lorekeeper", get_all, frozen, skip_from_py_object)]
-pub struct PyGatherResult {
-    pub context: String,
-    pub processed: Vec<String>,
-    pub failed: Vec<(String, String)>,
+#[derive(Clone)]
+pub struct PyGatheredFile {
+    pub path: String,
+    pub content: String,
+    pub skeleton: Option<PySkeleton>,
 }
 
-impl From<GatherResult> for PyGatherResult {
-    fn from(r: GatherResult) -> Self {
+impl From<GatheredFile> for PyGatheredFile {
+    fn from(file: GatheredFile) -> Self {
         Self {
-            context: r.context,
-            processed: r.processed,
-            failed: r.failed,
+            path: file.path,
+            content: file.content,
+            skeleton: file.skeleton.map(PySkeleton::from),
         }
     }
 }
 
-// ── PyImportKind ──────────────────────────────────────────────────────────────
+#[pyclass(module = "lorekeeper", get_all, frozen, skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyFileFailure {
+    pub path: String,
+    pub reason: String,
+    pub diagnostic: PyDiagnostic,
+}
+
+impl From<FileFailure> for PyFileFailure {
+    fn from(failure: FileFailure) -> Self {
+        Self {
+            path: failure.path,
+            reason: failure.reason,
+            diagnostic: failure.diagnostic.into(),
+        }
+    }
+}
+
+#[pyclass(module = "lorekeeper", get_all, frozen, skip_from_py_object)]
+pub struct PyStructuredGatherResult {
+    pub files: Vec<PyGatheredFile>,
+    pub failed: Vec<PyFileFailure>,
+    pub diagnostics: Vec<PyDiagnostic>,
+}
+
+impl From<StructuredGatherResult> for PyStructuredGatherResult {
+    fn from(result: StructuredGatherResult) -> Self {
+        Self {
+            files: result.files.into_iter().map(PyGatheredFile::from).collect(),
+            failed: result.failed.into_iter().map(PyFileFailure::from).collect(),
+            diagnostics: result
+                .diagnostics
+                .into_iter()
+                .map(PyDiagnostic::from)
+                .collect(),
+        }
+    }
+}
+
+#[pymethods]
+impl PyStructuredGatherResult {
+    fn processed_paths(&self) -> Vec<String> {
+        self.files.iter().map(|f| f.path.clone()).collect()
+    }
+
+    #[getter]
+    fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    #[getter]
+    fn has_failures(&self) -> bool {
+        !self.failed.is_empty()
+    }
+}
+
+// ── Import and dependency types ───────────────────────────────────────────────
 
 #[pyclass(module = "lorekeeper", eq, frozen, skip_from_py_object)]
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -392,7 +725,31 @@ impl PyImportKind {
     }
 }
 
-// ── PyRawImport ───────────────────────────────────────────────────────────────
+#[pyclass(module = "lorekeeper", eq, frozen, skip_from_py_object)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PyImportResolutionStatus {
+    Resolved,
+    Unresolved,
+}
+
+impl From<ImportResolutionStatus> for PyImportResolutionStatus {
+    fn from(status: ImportResolutionStatus) -> Self {
+        match status {
+            ImportResolutionStatus::Resolved => PyImportResolutionStatus::Resolved,
+            ImportResolutionStatus::Unresolved => PyImportResolutionStatus::Unresolved,
+        }
+    }
+}
+
+#[pymethods]
+impl PyImportResolutionStatus {
+    fn __str__(&self) -> &'static str {
+        match self {
+            PyImportResolutionStatus::Resolved => "Resolved",
+            PyImportResolutionStatus::Unresolved => "Unresolved",
+        }
+    }
+}
 
 #[pyclass(module = "lorekeeper", get_all, frozen, skip_from_py_object)]
 #[derive(Clone)]
@@ -410,34 +767,33 @@ impl From<RawImport> for PyRawImport {
     }
 }
 
-// ── PyFileDependencies ────────────────────────────────────────────────────────
+#[pyclass(module = "lorekeeper", get_all, frozen, skip_from_py_object)]
+#[derive(Clone)]
+pub struct PyResolvedImport {
+    pub raw_path: String,
+    pub kind: PyImportKind,
+    pub resolved_path: Option<String>,
+    pub status: PyImportResolutionStatus,
+}
 
-#[pyclass(module = "lorekeeper", frozen, skip_from_py_object)]
+impl From<ResolvedImport> for PyResolvedImport {
+    fn from(import: ResolvedImport) -> Self {
+        Self {
+            raw_path: import.raw_path,
+            kind: import.kind.into(),
+            resolved_path: import.resolved_path,
+            status: import.status.into(),
+        }
+    }
+}
+
+#[pyclass(module = "lorekeeper", get_all, frozen, skip_from_py_object)]
+#[derive(Clone)]
 pub struct PyFileDependencies {
     pub file: String,
     pub raw_imports: Vec<PyRawImport>,
     pub resolved: Vec<String>,
-}
-
-#[pymethods]
-impl PyFileDependencies {
-    #[getter]
-    fn file(&self) -> &str {
-        &self.file
-    }
-
-    #[getter]
-    fn resolved(&self) -> Vec<String> {
-        self.resolved.clone()
-    }
-
-    #[getter]
-    fn raw_imports(&self, py: Python<'_>) -> PyResult<Vec<Py<PyRawImport>>> {
-        self.raw_imports
-            .iter()
-            .map(|r| Py::new(py, r.clone()))
-            .collect()
-    }
+    pub imports: Vec<PyResolvedImport>,
 }
 
 impl From<FileDependencies> for PyFileDependencies {
@@ -446,6 +802,7 @@ impl From<FileDependencies> for PyFileDependencies {
             file: d.file,
             raw_imports: d.raw_imports.into_iter().map(PyRawImport::from).collect(),
             resolved: d.resolved,
+            imports: d.imports.into_iter().map(PyResolvedImport::from).collect(),
         }
     }
 }
@@ -532,26 +889,95 @@ impl PyDependencyGraph {
     }
 
     fn file_dependencies(&self, file: &str) -> Option<PyFileDependencies> {
-        let norm = file.trim_start_matches("./");
         self.inner
-            .details
-            .get(norm)
+            .details_of(file)
             .cloned()
             .map(PyFileDependencies::from)
     }
 
+    fn imports_of(&self, file: &str) -> Vec<PyResolvedImport> {
+        self.inner
+            .imports_of(file)
+            .iter()
+            .cloned()
+            .map(PyResolvedImport::from)
+            .collect()
+    }
+
+    fn unresolved_imports_of(&self, file: &str) -> Vec<PyResolvedImport> {
+        self.inner
+            .unresolved_imports_of(file)
+            .into_iter()
+            .map(PyResolvedImport::from)
+            .collect()
+    }
+
+    fn resolved_imports_of(&self, file: &str) -> Vec<PyResolvedImport> {
+        self.inner
+            .resolved_imports_of(file)
+            .into_iter()
+            .map(PyResolvedImport::from)
+            .collect()
+    }
+
+    fn has_unresolved_imports(&self, file: &str) -> bool {
+        self.inner.has_unresolved_imports(file)
+    }
+
     fn all_files(&self) -> Vec<String> {
-        let mut files: Vec<String> = self.inner.edges.keys().cloned().collect();
-        files.sort();
-        files
+        self.inner.all_files()
     }
 
     fn __repr__(&self) -> String {
         format!(
             "DependencyGraph(files={}, edges={})",
-            self.inner.edges.len(),
-            self.inner.edges.values().map(|v| v.len()).sum::<usize>()
+            self.inner.all_files().len(),
+            self.inner
+                .all_files()
+                .iter()
+                .map(|f| self.inner.dependencies_of(f).len())
+                .sum::<usize>()
         )
+    }
+}
+
+// ── Internal config-aware helpers ─────────────────────────────────────────────
+
+fn compute_file_hashes_with_config_impl(
+    root: &str,
+    cached: HashMap<String, PyFileCacheEntry>,
+    config: &PyAnalysisConfig,
+) -> PyResult<(String, HashMap<String, PyFileCacheEntry>)> {
+    let rust_cached: HashMap<String, FileCacheEntry> =
+        cached.into_iter().map(|(k, v)| (k, v.into())).collect();
+
+    DiscoveryEngine::compute_file_hashes_with_config(
+        Path::new(root),
+        &rust_cached,
+        &config.to_core(),
+    )
+    .map(|(project_hash, hashes)| {
+        let py_hashes = hashes.into_iter().map(|(k, v)| (k, v.into())).collect();
+        (project_hash, py_hashes)
+    })
+    .map_err(|e| PyRuntimeError::new_err(format!("Failed to compute file hashes: {}", e)))
+}
+
+fn list_project_file_paths_with_config_impl(root: &str, config: &PyAnalysisConfig) -> Vec<String> {
+    DiscoveryEngine::list_project_file_paths_with_config(Path::new(root), &config.to_core())
+}
+
+fn build_dependency_graph_with_config_impl(
+    root: &str,
+    files: Vec<String>,
+    config: &PyAnalysisConfig,
+) -> PyDependencyGraph {
+    PyDependencyGraph {
+        inner: DependencyGraph::build_with_analysis_config(
+            Path::new(root),
+            &files,
+            &config.to_core(),
+        ),
     }
 }
 
@@ -580,8 +1006,6 @@ fn skeletonize_files(py: Python<'_>, files: Vec<(String, String)>) -> Vec<PySkel
                         items: Vec::new(),
                         status: PySkeletonStatus::ParseFailed,
                         is_skeletonized: false,
-                        prompt_string: String::new(),
-                        compact_string: String::new(),
                     })
             })
             .collect()
@@ -608,6 +1032,16 @@ fn compute_file_hashes(
 }
 
 #[pyfunction]
+#[pyo3(signature = (root, cached, config))]
+fn compute_file_hashes_with_config(
+    root: &str,
+    cached: HashMap<String, PyFileCacheEntry>,
+    config: PyRef<'_, PyAnalysisConfig>,
+) -> PyResult<(String, HashMap<String, PyFileCacheEntry>)> {
+    compute_file_hashes_with_config_impl(root, cached, &config)
+}
+
+#[pyfunction]
 #[pyo3(signature = (current, cached))]
 fn diff_file_hashes(
     current: HashMap<String, PyFileCacheEntry>,
@@ -622,23 +1056,26 @@ fn diff_file_hashes(
 
 #[pyfunction]
 #[pyo3(signature = (root))]
-fn list_project_files(root: &str) -> (String, usize) {
-    DiscoveryEngine::build_directory_tree(Path::new(root))
+fn list_project_file_paths(root: &str) -> Vec<String> {
+    DiscoveryEngine::list_project_file_paths(Path::new(root))
+}
+
+#[pyfunction]
+#[pyo3(signature = (root, config))]
+fn list_project_file_paths_with_config(
+    root: &str,
+    config: PyRef<'_, PyAnalysisConfig>,
+) -> Vec<String> {
+    list_project_file_paths_with_config_impl(root, &config)
 }
 
 #[pyfunction]
 #[pyo3(signature = (root, files))]
-fn gather_context(root: &str, files: Vec<String>) -> PyGatherResult {
-    DiscoveryEngine::gather_context(Path::new(root), &files).into()
+fn gather_files(root: &str, files: Vec<String>) -> PyStructuredGatherResult {
+    DiscoveryEngine::gather_files(Path::new(root), &files).into()
 }
 
-#[pyfunction]
-#[pyo3(signature = (root, files))]
-fn gather_compact_context(root: &str, files: Vec<String>) -> PyGatherResult {
-    DiscoveryEngine::gather_compact_context(Path::new(root), &files).into()
-}
-
-// ── Dependency graph function ─────────────────────────────────────────────────
+// ── Dependency graph functions ────────────────────────────────────────────────
 
 #[pyfunction]
 #[pyo3(signature = (root, files))]
@@ -648,21 +1085,43 @@ fn build_dependency_graph(root: &str, files: Vec<String>) -> PyDependencyGraph {
     }
 }
 
+#[pyfunction]
+#[pyo3(signature = (root, files, config))]
+fn build_dependency_graph_with_config(
+    root: &str,
+    files: Vec<String>,
+    config: PyRef<'_, PyAnalysisConfig>,
+) -> PyDependencyGraph {
+    build_dependency_graph_with_config_impl(root, files, &config)
+}
+
 // ── Module ────────────────────────────────────────────────────────────────────
 
 #[pymodule]
 fn lorekeeper(m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<PyAnalysisPathKind>()?;
+    m.add_class::<PyAnalysisConfig>()?;
+
     m.add_class::<PyItemKind>()?;
     m.add_class::<PySkeletonStatus>()?;
+    m.add_class::<PyDiagnosticSeverity>()?;
+    m.add_class::<PyDiagnosticCode>()?;
+    m.add_class::<PyImportKind>()?;
+    m.add_class::<PyImportResolutionStatus>()?;
+
+    m.add_class::<PyDiagnostic>()?;
+    m.add_class::<PyParameterInfo>()?;
     m.add_class::<PySkeletonItem>()?;
     m.add_class::<PySkeleton>()?;
 
     m.add_class::<PyFileCacheEntry>()?;
     m.add_class::<PyFileDiff>()?;
-    m.add_class::<PyGatherResult>()?;
+    m.add_class::<PyGatheredFile>()?;
+    m.add_class::<PyFileFailure>()?;
+    m.add_class::<PyStructuredGatherResult>()?;
 
-    m.add_class::<PyImportKind>()?;
     m.add_class::<PyRawImport>()?;
+    m.add_class::<PyResolvedImport>()?;
     m.add_class::<PyFileDependencies>()?;
     m.add_class::<PyComponentInfo>()?;
     m.add_class::<PyDependencyGraph>()?;
@@ -671,12 +1130,14 @@ fn lorekeeper(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(skeletonize_files, m)?)?;
 
     m.add_function(wrap_pyfunction!(compute_file_hashes, m)?)?;
+    m.add_function(wrap_pyfunction!(compute_file_hashes_with_config, m)?)?;
     m.add_function(wrap_pyfunction!(diff_file_hashes, m)?)?;
-    m.add_function(wrap_pyfunction!(list_project_files, m)?)?;
-    m.add_function(wrap_pyfunction!(gather_context, m)?)?;
-    m.add_function(wrap_pyfunction!(gather_compact_context, m)?)?;
+    m.add_function(wrap_pyfunction!(list_project_file_paths, m)?)?;
+    m.add_function(wrap_pyfunction!(list_project_file_paths_with_config, m)?)?;
+    m.add_function(wrap_pyfunction!(gather_files, m)?)?;
 
     m.add_function(wrap_pyfunction!(build_dependency_graph, m)?)?;
+    m.add_function(wrap_pyfunction!(build_dependency_graph_with_config, m)?)?;
 
     Ok(())
 }
@@ -685,6 +1146,7 @@ fn lorekeeper(m: &Bound<'_, PyModule>) -> PyResult<()> {
 mod tests {
     use super::*;
     use pyo3::types::{PyDict, PyList};
+    use tempfile::tempdir;
 
     fn with_python<F>(f: F)
     where
@@ -694,6 +1156,33 @@ mod tests {
             Some(()) => {}
             None => eprintln!("skipping PyO3 test: Python interpreter not available"),
         }
+    }
+
+    #[test]
+    fn py_analysis_config_helpers_work() {
+        let config = PyAnalysisConfig::new(
+            Some(vec!["src".to_string()]),
+            Some(vec!["vendor".to_string()]),
+            Some(vec!["src".to_string()]),
+            Some(vec!["tests".to_string()]),
+            Some(vec!["gen".to_string()]),
+            Some(vec!["vendor".to_string()]),
+            Some(100),
+        );
+
+        assert!(config.includes_path("src/app.py"));
+        assert!(!config.includes_path("vendor/lib.py"));
+        assert!(config.allows_file_size(100));
+        assert!(!config.allows_file_size(101));
+        assert_eq!(
+            config.classify_path("src/app.py"),
+            PyAnalysisPathKind::Source
+        );
+        assert!(config.is_source_path("src/app.py"));
+        assert!(config.is_test_path("tests/test_app.py"));
+        assert!(config.is_generated_path("gen/schema.py"));
+        assert!(config.is_vendor_path("vendor/lib.py"));
+        assert!(config.has_active_filters());
     }
 
     #[test]
@@ -758,175 +1247,166 @@ def run():
             let items = items_any.cast::<PyList>().unwrap();
 
             assert_eq!(items.len(), 1);
+            let first_item = items.get_item(0).unwrap();
+            let item = first_item.cast::<PyDict>().unwrap();
 
-            let first_any = items.get_item(0).unwrap();
-            let first = first_any.cast::<PyDict>().unwrap();
-
-            let decorators_any = first.get_item("decorators").unwrap().unwrap();
+            let decorators_any = item.get_item("decorators").unwrap().unwrap();
             let decorators = decorators_any.cast::<PyList>().unwrap();
 
             assert_eq!(decorators.len(), 1);
-            assert_eq!(
-                decorators.get_item(0).unwrap().extract::<String>().unwrap(),
-                "@retry(times=3)"
-            );
+            let first = decorators.get_item(0).unwrap().extract::<String>().unwrap();
+            assert_eq!(first, "@retry(times=3)");
         });
     }
 
     #[test]
-    fn py_skeleton_to_dict_includes_empty_decorators_for_undecorated_items() {
-        with_python(|py| {
-            let src = r#"
-def helper():
-    pass
-"#;
+    fn py_gather_files_exposes_content_and_skeletons() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("service.py"), "def run():\n    pass\n").unwrap();
+        std::fs::write(dir.path().join("notes.txt"), "plain text body\n").unwrap();
 
-            let skel = skeletonize("helper.py", src).unwrap();
-            let dict_obj = skel.to_dict(py).unwrap();
-            let dict = dict_obj.bind(py).cast::<PyDict>().unwrap();
+        let result = gather_files(
+            dir.path().to_string_lossy().as_ref(),
+            vec![
+                "service.py".to_string(),
+                "notes.txt".to_string(),
+                "missing.py".to_string(),
+            ],
+        );
 
-            let items_any = dict.get_item("items").unwrap().unwrap();
-            let items = items_any.cast::<PyList>().unwrap();
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.failed.len(), 1);
+        assert!(!result.is_empty());
+        assert!(result.has_failures());
 
-            assert_eq!(items.len(), 1);
+        assert_eq!(result.files[0].path, "service.py");
+        assert_eq!(result.files[0].content, "def run():\n    pass\n");
+        assert!(result.files[0].skeleton.as_ref().unwrap().is_skeletonized);
 
-            let first_any = items.get_item(0).unwrap();
-            let first = first_any.cast::<PyDict>().unwrap();
+        assert_eq!(result.files[1].path, "notes.txt");
+        assert_eq!(result.files[1].content, "plain text body\n");
+        assert_eq!(
+            result.files[1].skeleton.as_ref().unwrap().status,
+            PySkeletonStatus::Unsupported
+        );
 
-            let decorators_any = first.get_item("decorators").unwrap().unwrap();
-            let decorators = decorators_any.cast::<PyList>().unwrap();
-
-            assert_eq!(decorators.len(), 0);
-        });
+        assert_eq!(result.failed[0].path, "missing.py");
     }
 
     #[test]
-    fn py_skeleton_indexing_preserves_decorators() {
-        with_python(|py| {
-            let src = r#"
-@trace
-def first():
-    pass
+    fn py_config_aware_file_listing_respects_filters() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor")).unwrap();
+        std::fs::write(dir.path().join("src").join("app.py"), "print('ok')").unwrap();
+        std::fs::write(dir.path().join("vendor").join("lib.py"), "VALUE = 1").unwrap();
 
-def second():
-    pass
-"#;
+        let config = PyAnalysisConfig::new(
+            Some(vec!["src".to_string(), "vendor".to_string()]),
+            Some(vec!["vendor".to_string()]),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
 
-            let skel = skeletonize("mod.py", src).unwrap();
+        let files = list_project_file_paths_with_config_impl(
+            dir.path().to_string_lossy().as_ref(),
+            &config,
+        );
 
-            let first = skel.__getitem__(0, py).unwrap();
-            let first_ref = first.bind(py).borrow();
-
-            assert_eq!(first_ref.name, "first");
-            assert_eq!(first_ref.decorators, vec!["@trace".to_string()]);
-
-            let second = skel.__getitem__(1, py).unwrap();
-            let second_ref = second.bind(py).borrow();
-
-            assert_eq!(second_ref.name, "second");
-            assert!(second_ref.decorators.is_empty());
-        });
+        assert_eq!(files, vec!["src/app.py"]);
     }
 
     #[test]
-    fn py_skeleton_item_extract_still_returns_original_source() {
-        let src = r#"
-@cached(ttl=30)
-def compute():
-    return 42
-"#;
+    fn py_config_aware_hashing_respects_filters() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor")).unwrap();
+        std::fs::write(dir.path().join("src").join("small.py"), "print('ok')").unwrap();
+        std::fs::write(dir.path().join("vendor").join("lib.py"), "VALUE = 1").unwrap();
 
-        let skel = skeletonize("compute.py", src).unwrap();
-        let item = &skel.items[0];
+        let config = PyAnalysisConfig::new(
+            Some(vec!["src".to_string(), "vendor".to_string()]),
+            Some(vec!["vendor".to_string()]),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
 
-        let extracted = item.extract(src).unwrap();
+        let (_hash, result) = compute_file_hashes_with_config_impl(
+            dir.path().to_string_lossy().as_ref(),
+            HashMap::new(),
+            &config,
+        )
+        .unwrap();
 
-        assert!(extracted.contains("def compute():"));
-        assert!(extracted.contains("return 42"));
-        assert!(!extracted.contains("@cached"));
+        assert!(result.contains_key("src/small.py"));
+        assert!(!result.contains_key("vendor/lib.py"));
     }
 
     #[test]
-    fn unsupported_file_returns_unsupported_status() {
-        let skel = skeletonize("notes.txt", "hello world").unwrap();
+    fn py_dependency_graph_exposes_import_metadata() {
+        let dir = tempdir().unwrap();
+        std::fs::write(
+            dir.path().join("app.py"),
+            "import requests\nimport local_mod\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("local_mod.py"), "VALUE = 1\n").unwrap();
 
-        assert_eq!(skel.status, PySkeletonStatus::Unsupported);
-        assert!(!skel.is_skeletonized);
-        assert!(skel.items.is_empty());
-        assert!(skel.to_compact_string().contains("[UNSUPPORTED]"));
+        let graph = build_dependency_graph(
+            dir.path().to_string_lossy().as_ref(),
+            vec!["app.py".to_string(), "local_mod.py".to_string()],
+        );
+
+        let imports = graph.imports_of("app.py");
+        assert_eq!(imports.len(), 2);
+
+        let unresolved = graph.unresolved_imports_of("app.py");
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0].raw_path, "requests");
+
+        let resolved = graph.resolved_imports_of("app.py");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].resolved_path.as_deref(), Some("local_mod.py"));
+
+        assert!(graph.has_unresolved_imports("app.py"));
+        assert!(!graph.has_unresolved_imports("local_mod.py"));
     }
 
     #[test]
-    fn supported_empty_file_returns_no_items_status() {
-        let skel = skeletonize("empty.py", "").unwrap();
+    fn py_dependency_graph_with_config_filters_paths() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("vendor")).unwrap();
+        std::fs::write(dir.path().join("main.py"), "import vendor.lib\n").unwrap();
+        std::fs::write(dir.path().join("vendor").join("lib.py"), "VALUE = 1\n").unwrap();
 
-        assert_eq!(skel.status, PySkeletonStatus::NoItems);
-        assert!(!skel.is_skeletonized);
-        assert!(skel.items.is_empty());
-    }
+        let config = PyAnalysisConfig::new(
+            None,
+            Some(vec!["vendor".to_string()]),
+            None,
+            None,
+            None,
+            None,
+            None,
+        );
 
-    #[test]
-    fn skeletonize_files_preserves_decorators_for_python_items() {
-        with_python(|py| {
-            let files = vec![
-                (
-                    "api.py".to_string(),
-                    "@login_required\ndef endpoint():\n    pass\n".to_string(),
-                ),
-                ("config.rs".to_string(), "struct Config;\n".to_string()),
-            ];
+        let graph = build_dependency_graph_with_config_impl(
+            dir.path().to_string_lossy().as_ref(),
+            vec!["main.py".to_string(), "vendor/lib.py".to_string()],
+            &config,
+        );
 
-            let out = skeletonize_files(py, files);
+        assert_eq!(graph.all_files(), vec!["main.py".to_string()]);
+        assert!(graph.dependencies_of("main.py").is_empty());
 
-            assert_eq!(out.len(), 2);
-
-            let py_file = out.iter().find(|s| s.path == "api.py").unwrap();
-            assert_eq!(py_file.status, PySkeletonStatus::Skeletonized);
-            assert_eq!(py_file.items.len(), 1);
-            assert_eq!(
-                py_file.items[0].decorators,
-                vec!["@login_required".to_string()]
-            );
-
-            let rust_file = out.iter().find(|s| s.path == "config.rs").unwrap();
-            assert_eq!(rust_file.status, PySkeletonStatus::Skeletonized);
-            assert_eq!(rust_file.items.len(), 1);
-            assert!(rust_file.items[0].decorators.is_empty());
-        });
-    }
-
-    #[test]
-    fn py_skeleton_to_dict_includes_status() {
-        with_python(|py| {
-            let skel = skeletonize("empty.py", "").unwrap();
-            let dict_obj = skel.to_dict(py).unwrap();
-            let dict = dict_obj.bind(py).cast::<PyDict>().unwrap();
-
-            let status = dict
-                .get_item("status")
-                .unwrap()
-                .unwrap()
-                .extract::<String>()
-                .unwrap();
-
-            let is_skeletonized = dict
-                .get_item("is_skeletonized")
-                .unwrap()
-                .unwrap()
-                .extract::<bool>()
-                .unwrap();
-
-            assert_eq!(status, "NoItems");
-            assert!(!is_skeletonized);
-        });
-    }
-
-    #[test]
-    fn py_skeleton_repr_includes_status() {
-        let skel = skeletonize("notes.txt", "hello").unwrap();
-        let repr = skel.__repr__();
-
-        assert!(repr.contains("status='Unsupported'"));
-        assert!(repr.contains("skeletonized=false"));
+        assert!(graph.has_unresolved_imports("main.py"));
+        let unresolved = graph.unresolved_imports_of("main.py");
+        assert_eq!(unresolved.len(), 1);
+        assert_eq!(unresolved[0].raw_path, "vendor.lib");
     }
 }

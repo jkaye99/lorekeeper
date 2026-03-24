@@ -4,10 +4,12 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
-use crate::skeletonizer::{self, skeletonize};
+use crate::config::AnalysisConfig;
+use crate::diagnostics::{Diagnostic, DiagnosticCode};
+use crate::skeletonizer::{Skeleton, skeletonize};
 
 #[derive(Deserialize, Serialize, Debug, Clone)]
 pub struct FileCacheEntry {
@@ -34,12 +36,39 @@ impl FileDiff {
     }
 }
 
-pub struct GatherResult {
-    pub context: String,
-    pub processed: Vec<String>,
-    pub failed: Vec<(String, String)>,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GatheredFile {
+    pub path: String,
+    pub content: String,
+    pub skeleton: Option<Skeleton>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileFailure {
+    pub path: String,
+    pub reason: String,
+    pub diagnostic: Diagnostic,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StructuredGatherResult {
+    pub files: Vec<GatheredFile>,
+    pub failed: Vec<FileFailure>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+impl StructuredGatherResult {
+    pub fn processed_paths(&self) -> Vec<String> {
+        self.files.iter().map(|f| f.path.clone()).collect()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty()
+    }
+
+    pub fn has_failures(&self) -> bool {
+        !self.failed.is_empty()
+    }
+}
 pub struct DiscoveryEngine;
 
 impl DiscoveryEngine {
@@ -50,15 +79,95 @@ impl DiscoveryEngine {
         Ok(blake3::hash(&contents).to_hex().to_string())
     }
 
+    fn should_include_entry(
+        root: &Path,
+        path: &Path,
+        config: &AnalysisConfig,
+        size_bytes: Option<u64>,
+    ) -> bool {
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(path)
+            .to_string_lossy()
+            .to_string();
+
+        let size_ok = size_bytes
+            .map(|size| config.allows_file_size(size))
+            .unwrap_or(true);
+
+        size_ok && config.includes_path(&rel)
+    }
+
+    fn requested_path_has_traversal(file_path_str: &str) -> bool {
+        Path::new(file_path_str).components().any(|c| {
+            matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            )
+        })
+    }
+
+    fn normalize_requested_path(file_path_str: &str) -> PathBuf {
+        Path::new(file_path_str)
+            .components()
+            .filter_map(|c| match c {
+                Component::Normal(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn list_project_file_paths(root: &Path) -> Vec<String> {
+        Self::list_project_file_paths_with_config(root, &AnalysisConfig::default())
+    }
+
+    pub fn list_project_file_paths_with_config(
+        root: &Path,
+        config: &AnalysisConfig,
+    ) -> Vec<String> {
+        let mut entries: Vec<String> = WalkBuilder::new(root)
+            .standard_filters(true)
+            .build()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().map_or(false, |ft| ft.is_file()))
+            .filter_map(|e| {
+                let size_bytes = e.metadata().ok().map(|m| m.len());
+                if !Self::should_include_entry(root, e.path(), config, size_bytes) {
+                    return None;
+                }
+
+                e.path()
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|rel| rel.to_string_lossy().to_string())
+            })
+            .collect();
+
+        entries.sort_unstable();
+        entries
+    }
+
     pub fn compute_file_hashes(
         root: &Path,
         cached: &HashMap<String, FileCacheEntry>,
+    ) -> Result<(String, HashMap<String, FileCacheEntry>)> {
+        Self::compute_file_hashes_with_config(root, cached, &AnalysisConfig::default())
+    }
+
+    pub fn compute_file_hashes_with_config(
+        root: &Path,
+        cached: &HashMap<String, FileCacheEntry>,
+        config: &AnalysisConfig,
     ) -> Result<(String, HashMap<String, FileCacheEntry>)> {
         let entries: Vec<_> = WalkBuilder::new(root)
             .standard_filters(true)
             .build()
             .filter_map(|e| e.ok())
             .filter(|e| e.file_type().map_or(false, |ft| ft.is_file()))
+            .filter(|e| {
+                let size_bytes = e.metadata().ok().map(|m| m.len());
+                Self::should_include_entry(root, e.path(), config, size_bytes)
+            })
             .collect();
 
         let file_hashes: HashMap<String, FileCacheEntry> = entries
@@ -141,118 +250,107 @@ impl DiscoveryEngine {
         }
     }
 
-    pub fn build_directory_tree(root: &Path) -> (String, usize) {
-        let mut entries: Vec<String> = WalkBuilder::new(root)
-            .standard_filters(true)
-            .build()
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().map_or(false, |ft| ft.is_file()))
-            .filter_map(|e| {
-                e.path().strip_prefix(root).ok().map(|rel| {
-                    let mut s = String::with_capacity(rel.as_os_str().len() + 2);
-                    s.push_str("./");
-                    s.push_str(&rel.to_string_lossy());
-                    s
-                })
-            })
-            .collect();
-
-        entries.sort_unstable();
-
-        let count = entries.len();
-        let tree = entries.join("\n");
-        (tree, count)
-    }
-
-    pub fn gather_context(root: &Path, files: &[String]) -> GatherResult {
-        Self::gather_with(root, files, |skeleton, content| {
-            if skeleton.is_skeletonized() {
-                skeleton.to_prompt_string()
-            } else {
-                content.to_string()
-            }
-        })
-    }
-
-    pub fn gather_compact_context(root: &Path, files: &[String]) -> GatherResult {
-        Self::gather_with(root, files, |skeleton, _content| {
-            if skeleton.is_skeletonized() {
-                skeleton.to_compact_string()
-            } else {
-                String::new()
-            }
-        })
-    }
-
-    fn gather_with<F>(root: &Path, files: &[String], render: F) -> GatherResult
-    where
-        F: Fn(skeletonizer::Skeleton, &str) -> String + Sync,
-    {
-        let results: Vec<(Option<String>, Option<(String, String)>, String)> = files
+    pub fn gather_files(root: &Path, files: &[String]) -> StructuredGatherResult {
+        let results: Vec<(Option<GatheredFile>, Option<FileFailure>, Vec<Diagnostic>)> = files
             .par_iter()
             .map(|file_path_str| {
-                let rel: std::path::PathBuf = std::path::Path::new(file_path_str)
-                    .components()
-                    .filter_map(|c| match c {
-                        std::path::Component::Normal(s) => Some(s),
-                        _ => None,
-                    })
-                    .collect();
+                if Self::requested_path_has_traversal(file_path_str) {
+                    let diagnostic = Diagnostic::error(
+                        DiagnosticCode::PathTraversalBlocked,
+                        "path traversal outside project root",
+                    )
+                    .with_path(file_path_str.clone());
 
-                let final_path = root.join(&rel);
-
-                if !final_path.starts_with(root) {
-                    let reason = "path traversal outside project root".to_string();
-                    return (None, Some((file_path_str.clone(), reason)), String::new());
+                    return (
+                        None,
+                        Some(FileFailure {
+                            path: file_path_str.clone(),
+                            reason: diagnostic.message.clone(),
+                            diagnostic: diagnostic.clone(),
+                        }),
+                        vec![diagnostic],
+                    );
                 }
 
+                let rel = Self::normalize_requested_path(file_path_str);
+                let final_path = root.join(&rel);
+
                 match fs::read_to_string(&final_path) {
-                    Ok(content) => {
-                        let body = skeletonize(&final_path, &content)
-                            .map(|s| render(s, &content))
-                            .unwrap_or_else(|_| content.clone());
+                    Ok(content) => match skeletonize(&final_path, &content) {
+                        Ok(skeleton) => {
+                            let diagnostics: Vec<Diagnostic> = skeleton
+                                .diagnostics()
+                                .into_iter()
+                                .map(|d| Diagnostic {
+                                    path: Some(file_path_str.clone()),
+                                    ..d
+                                })
+                                .collect();
 
-                        if body.trim().is_empty() {
-                            return (None, None, String::new());
+                            (
+                                Some(GatheredFile {
+                                    path: file_path_str.clone(),
+                                    content,
+                                    skeleton: Some(skeleton),
+                                }),
+                                None,
+                                diagnostics,
+                            )
                         }
+                        Err(e) => {
+                            let diagnostic = Diagnostic::error(
+                                DiagnosticCode::SkeletonizationFailed,
+                                format!("Skeletonization failed: {e}"),
+                            )
+                            .with_path(file_path_str.clone());
 
-                        let capacity = file_path_str.len() + body.len() + 25;
-                        let mut block = String::with_capacity(capacity);
-                        block.push_str("\n--- FILE: ");
-                        block.push_str(file_path_str);
-                        block.push_str(" ---\n");
-                        block.push_str(&body);
-                        block.push('\n');
-
-                        (Some(file_path_str.clone()), None, block)
-                    }
+                            (
+                                Some(GatheredFile {
+                                    path: file_path_str.clone(),
+                                    content,
+                                    skeleton: None,
+                                }),
+                                None,
+                                vec![diagnostic],
+                            )
+                        }
+                    },
                     Err(e) => {
-                        let reason = e.to_string();
-                        (None, Some((file_path_str.clone(), reason)), String::new())
+                        let diagnostic =
+                            Diagnostic::error(DiagnosticCode::FileReadFailed, e.to_string())
+                                .with_path(file_path_str.clone());
+
+                        (
+                            None,
+                            Some(FileFailure {
+                                path: file_path_str.clone(),
+                                reason: diagnostic.message.clone(),
+                                diagnostic: diagnostic.clone(),
+                            }),
+                            vec![diagnostic],
+                        )
                     }
                 }
             })
             .collect();
-
-        let mut processed = Vec::new();
+        let mut files_out = Vec::new();
         let mut failed = Vec::new();
-        let total_context_capacity: usize = results.iter().map(|(_, _, block)| block.len()).sum();
-        let mut context = String::with_capacity(total_context_capacity);
+        let mut diagnostics = Vec::new();
 
-        for (success, failure, block) in results {
-            if let Some(path) = success {
-                processed.push(path);
-                context.push_str(&block);
+        for (success, failure, file_diagnostics) in results {
+            if let Some(file) = success {
+                files_out.push(file);
             }
             if let Some(err) = failure {
                 failed.push(err);
             }
+            diagnostics.extend(file_diagnostics);
         }
 
-        GatherResult {
-            context,
-            processed,
+        StructuredGatherResult {
+            files: files_out,
             failed,
+            diagnostics,
         }
     }
 }
@@ -316,23 +414,39 @@ mod tests {
     }
 
     #[test]
-    fn build_directory_tree_returns_sorted_relative_paths_with_prefix() {
+    fn list_project_file_paths_returns_sorted_relative_paths_without_prefix() {
         let dir = tempdir().unwrap();
 
         fs::write(dir.path().join("b.rs"), "fn b() {}").unwrap();
         fs::create_dir_all(dir.path().join("nested")).unwrap();
         fs::write(dir.path().join("nested").join("a.py"), "def a(): pass").unwrap();
 
-        let (tree, count) = DiscoveryEngine::build_directory_tree(dir.path());
+        let files = DiscoveryEngine::list_project_file_paths(dir.path());
 
-        assert_eq!(count, 2);
-
-        let lines: Vec<_> = tree.lines().collect();
-        assert_eq!(lines, vec!["./b.rs", "./nested/a.py"]);
+        assert_eq!(files, vec!["b.rs", "nested/a.py"]);
     }
 
     #[test]
-    fn build_directory_tree_respects_gitignore() {
+    fn list_project_file_paths_with_config_filters_paths() {
+        let dir = tempdir().unwrap();
+
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("vendor")).unwrap();
+        fs::write(dir.path().join("src").join("app.py"), "def run(): pass").unwrap();
+        fs::write(dir.path().join("vendor").join("lib.py"), "VALUE = 1").unwrap();
+
+        let config = AnalysisConfig {
+            include_roots: vec!["src".to_string(), "vendor".to_string()],
+            exclude_roots: vec!["vendor".to_string()],
+            ..AnalysisConfig::default()
+        };
+
+        let files = DiscoveryEngine::list_project_file_paths_with_config(dir.path(), &config);
+        assert_eq!(files, vec!["src/app.py"]);
+    }
+
+    #[test]
+    fn list_project_file_paths_respects_gitignore() {
         let dir = tempdir().unwrap();
 
         std::fs::create_dir(dir.path().join(".git")).unwrap();
@@ -341,10 +455,9 @@ mod tests {
         fs::write(dir.path().join("ignored.rs"), "fn ignored() {}").unwrap();
         fs::write(dir.path().join("visible.rs"), "fn visible() {}").unwrap();
 
-        let (tree, _count) = DiscoveryEngine::build_directory_tree(dir.path());
+        let files = DiscoveryEngine::list_project_file_paths(dir.path());
 
-        assert!(tree.contains("visible.rs"));
-        assert!(!tree.contains("ignored.rs"));
+        assert_eq!(files, vec!["visible.rs"]);
     }
 
     #[test]
@@ -379,7 +492,6 @@ mod tests {
         let (_project_hash_1, hashes_1) =
             DiscoveryEngine::compute_file_hashes(dir.path(), &cached).unwrap();
 
-        // Ensure mtime granularity ticks on filesystems with 1-second precision.
         thread::sleep(Duration::from_secs(1));
         fs::write(&path, "fn a() { println!(\"hi\"); }").unwrap();
 
@@ -391,74 +503,156 @@ mod tests {
     }
 
     #[test]
-    fn gather_context_uses_skeleton_for_supported_files_and_raw_text_for_unsupported() {
+    fn compute_file_hashes_with_config_skips_excluded_or_oversized_files() {
         let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("src")).unwrap();
+        fs::create_dir_all(dir.path().join("vendor")).unwrap();
 
-        fs::write(dir.path().join("service.py"), "def run():\n    pass\n").unwrap();
+        fs::write(dir.path().join("src").join("small.py"), "print('ok')").unwrap();
+        fs::write(dir.path().join("vendor").join("lib.py"), "VALUE = 1").unwrap();
+        fs::write(dir.path().join("src").join("big.py"), "x".repeat(200)).unwrap();
 
-        fs::write(
-            dir.path().join("notes.txt"),
-            "plain text body\nsecond line\n",
-        )
-        .unwrap();
+        let config = AnalysisConfig {
+            include_roots: vec!["src".to_string(), "vendor".to_string()],
+            exclude_roots: vec!["vendor".to_string()],
+            max_file_size_bytes: Some(100),
+            ..AnalysisConfig::default()
+        };
 
-        let files = vec!["service.py".to_string(), "notes.txt".to_string()];
-        let result = DiscoveryEngine::gather_context(dir.path(), &files);
+        let cached = HashMap::new();
+        let (_project_hash, hashes) =
+            DiscoveryEngine::compute_file_hashes_with_config(dir.path(), &cached, &config).unwrap();
 
-        assert_eq!(result.failed.len(), 0);
-        assert_eq!(result.processed.len(), 2);
-
-        assert!(result.context.contains("--- FILE: service.py ---"));
-        assert!(
-            result
-                .context
-                .contains("[SKETCH] Architectural skeleton of")
-        );
-
-        assert!(result.context.contains("--- FILE: notes.txt ---"));
-        assert!(result.context.contains("plain text body"));
+        assert!(hashes.contains_key("src/small.py"));
+        assert!(!hashes.contains_key("vendor/lib.py"));
+        assert!(!hashes.contains_key("src/big.py"));
     }
 
     #[test]
-    fn gather_compact_context_omits_unsupported_files() {
+    fn gather_files_returns_structured_per_file_inputs() {
         let dir = tempdir().unwrap();
 
         fs::write(dir.path().join("service.py"), "def run():\n    pass\n").unwrap();
-
         fs::write(dir.path().join("notes.txt"), "plain text body\n").unwrap();
 
         let files = vec!["service.py".to_string(), "notes.txt".to_string()];
-        let result = DiscoveryEngine::gather_compact_context(dir.path(), &files);
+        let result = DiscoveryEngine::gather_files(dir.path(), &files);
 
-        assert_eq!(result.failed.len(), 0);
-        assert_eq!(result.processed, vec!["service.py".to_string()]);
-        assert!(result.context.contains("--- FILE: service.py ---"));
-        assert!(result.context.contains("[COMPACT]"));
-        assert!(!result.context.contains("notes.txt"));
-        assert!(!result.context.contains("plain text body"));
+        assert!(result.failed.is_empty());
+        assert_eq!(result.processed_paths(), vec!["service.py", "notes.txt"]);
+
+        assert_eq!(result.files.len(), 2);
+        assert_eq!(result.files[0].path, "service.py");
+        assert_eq!(result.files[0].content, "def run():\n    pass\n");
+        assert!(result.files[0].skeleton.as_ref().unwrap().is_skeletonized());
+        assert_eq!(result.files[1].path, "notes.txt");
+        assert_eq!(result.files[1].content, "plain text body\n");
+        assert_eq!(
+            result.files[1].skeleton.as_ref().unwrap().status,
+            crate::skeletonizer::SkeletonStatus::Unsupported
+        );
     }
 
     #[test]
-    fn gather_context_reports_missing_files_as_failures() {
+    fn gather_files_keeps_unsupported_files_and_reports_diagnostics() {
+        let dir = tempdir().unwrap();
+
+        fs::write(dir.path().join("service.py"), "def run():\n    pass\n").unwrap();
+        fs::write(dir.path().join("notes.txt"), "plain text body\n").unwrap();
+
+        let files = vec!["service.py".to_string(), "notes.txt".to_string()];
+        let result = DiscoveryEngine::gather_files(dir.path(), &files);
+
+        assert!(result.failed.is_empty());
+        assert_eq!(result.processed_paths(), vec!["service.py", "notes.txt"]);
+        assert_eq!(result.files.len(), 2);
+        assert!(result.files[0].skeleton.as_ref().unwrap().is_skeletonized());
+        assert_eq!(
+            result.files[1].skeleton.as_ref().unwrap().status,
+            crate::skeletonizer::SkeletonStatus::Unsupported
+        );
+
+        assert_eq!(result.diagnostics.len(), 1);
+        assert_eq!(
+            result.diagnostics[0].code,
+            DiagnosticCode::UnsupportedLanguage
+        );
+        assert_eq!(result.diagnostics[0].path.as_deref(), Some("notes.txt"));
+    }
+    #[test]
+    fn gather_structured_context_reports_missing_files_as_failures() {
         let dir = tempdir().unwrap();
 
         let files = vec!["missing.py".to_string()];
-        let result = DiscoveryEngine::gather_context(dir.path(), &files);
+        let result = DiscoveryEngine::gather_files(dir.path(), &files);
 
-        assert!(result.processed.is_empty());
+        assert!(result.files.is_empty());
         assert_eq!(result.failed.len(), 1);
-        assert_eq!(result.failed[0].0, "missing.py");
+        assert_eq!(result.failed[0].path, "missing.py");
     }
 
     #[test]
-    fn gather_context_blocks_path_traversal() {
+    fn gather_structured_context_blocks_path_traversal() {
         let dir = tempdir().unwrap();
 
         let files = vec!["../outside.py".to_string()];
-        let result = DiscoveryEngine::gather_context(dir.path(), &files);
+        let result = DiscoveryEngine::gather_files(dir.path(), &files);
 
-        assert!(result.processed.is_empty());
+        assert!(result.files.is_empty());
         assert_eq!(result.failed.len(), 1);
-        assert_eq!(result.failed[0].0, "../outside.py");
+        assert_eq!(result.failed[0].path, "../outside.py");
+        assert_eq!(
+            result.failed[0].diagnostic.code,
+            DiagnosticCode::PathTraversalBlocked
+        );
+    }
+
+    #[test]
+    fn structured_gather_reports_failures_with_typed_records() {
+        let dir = tempdir().unwrap();
+
+        let files = vec!["../outside.py".to_string(), "missing.py".to_string()];
+        let result = DiscoveryEngine::gather_files(dir.path(), &files);
+
+        assert!(result.files.is_empty());
+        assert_eq!(result.failed.len(), 2);
+        assert_eq!(result.failed[0].path, "../outside.py");
+        assert_eq!(
+            result.failed[0].diagnostic.code,
+            DiagnosticCode::PathTraversalBlocked
+        );
+        assert_eq!(result.failed[1].path, "missing.py");
+        assert_eq!(
+            result.failed[1].diagnostic.code,
+            DiagnosticCode::FileReadFailed
+        );
+
+        assert_eq!(result.diagnostics.len(), 2);
+    }
+
+    #[test]
+    fn structured_gather_result_helpers_report_empty_and_failures() {
+        let empty = StructuredGatherResult {
+            files: Vec::new(),
+            failed: Vec::new(),
+            diagnostics: Vec::new(),
+        };
+
+        assert!(empty.is_empty());
+        assert!(!empty.has_failures());
+
+        let with_failure = StructuredGatherResult {
+            files: Vec::new(),
+            failed: vec![FileFailure {
+                path: "missing.py".to_string(),
+                reason: "missing".to_string(),
+                diagnostic: Diagnostic::error(DiagnosticCode::FileReadFailed, "missing")
+                    .with_path("missing.py"),
+            }],
+            diagnostics: Vec::new(),
+        };
+
+        assert!(with_failure.is_empty());
+        assert!(with_failure.has_failures());
     }
 }

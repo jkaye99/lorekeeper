@@ -13,3 +13,7 @@ path = "src/lib.rs"
 lorekeeper-core = { path = "../core" }
 pyo3.workspace = true
 rayon.workspace = true
+
+[dev-dependencies]
+tempfile = "3.27.0"
+

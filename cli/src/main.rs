@@ -1,6 +1,7 @@
 mod config;
 mod llm;
 mod orchestrator;
+mod render;
 
 use anyhow::{Context, Result};
 use clap::Parser;
@@ -11,9 +12,20 @@ use std::path::Path;
 use crate::config::AppConfig;
 use crate::llm::LlmRuntime;
 use crate::orchestrator::{IntelligenceOrchestrator, ScholarReport};
+use crate::render::{render_compact_context, render_prompt_context, render_skeleton_prompt};
 use lorekeeper_core::{
     CacheEntry, ComponentInfo, DependencyGraph, DiscoveryEngine, FileCacheEntry,
+    StructuredGatherResult,
 };
+
+fn warn_failures(result: &StructuredGatherResult) {
+    for failure in &result.failed {
+        eprintln!(
+            "[WARN] Could not process {}: {}",
+            failure.path, failure.reason
+        );
+    }
+}
 
 #[tokio::main]
 async fn main() -> Result<()> {
@@ -51,14 +63,19 @@ async fn main() -> Result<()> {
         }
 
         println!("\n--- PROMPT STRING ---");
-        println!("{}", skeleton.to_prompt_string());
+        println!("{}", render_skeleton_prompt(&skeleton));
 
         let root = fs::canonicalize(&config.path)
             .with_context(|| format!("Path not found: {}", config.path.display()))?;
+        let analysis_config = config.load_analysis_config(&root)?;
+        if let Some(path) = config.resolve_analysis_config_path(&root) {
+            println!("Using analysis config {}", path.display());
+        }
 
-        let (listing, _) = DiscoveryEngine::build_directory_tree(&root);
-        let all_files: Vec<String> = listing.lines().map(|l| l.to_string()).collect();
-        let dep_graph = DependencyGraph::build(&root, &all_files);
+        let all_files =
+            DiscoveryEngine::list_project_file_paths_with_config(&root, &analysis_config);
+        let dep_graph =
+            DependencyGraph::build_with_analysis_config(&root, &all_files, &analysis_config);
 
         let inspect_rel = fs::canonicalize(inspect_path)
             .ok()
@@ -112,6 +129,10 @@ async fn main() -> Result<()> {
     if let Some(feedback) = &config.refine {
         let root = fs::canonicalize(&config.path)
             .with_context(|| format!("Path not found: {}", config.path.display()))?;
+        let analysis_config = config.load_analysis_config(&root)?;
+        if let Some(path) = config.resolve_analysis_config_path(&root) {
+            println!("Using analysis config {}", path.display());
+        }
 
         let cached: CacheEntry<ScholarReport> = Path::new(cache_path)
             .exists()
@@ -131,11 +152,11 @@ async fn main() -> Result<()> {
         let existing_readme = fs::read_to_string(&config.output)
             .with_context(|| format!("Could not read existing output file: {}", config.output))?;
 
-        let all_files: Vec<String> = {
-            let (listing, _) = DiscoveryEngine::build_directory_tree(&root);
-            listing.lines().map(|l| l.to_string()).collect()
-        };
-        let gathered = DiscoveryEngine::gather_context(&root, &all_files);
+        let all_files =
+            DiscoveryEngine::list_project_file_paths_with_config(&root, &analysis_config);
+        let gathered = DiscoveryEngine::gather_files(&root, &all_files);
+        warn_failures(&gathered);
+        let gathered_context = render_prompt_context(&gathered);
 
         let template = config
             .template
@@ -150,7 +171,7 @@ async fn main() -> Result<()> {
             .refine_documentation(
                 &existing_readme,
                 &architecture,
-                &gathered.context,
+                &gathered_context,
                 feedback,
                 template.as_deref(),
             )
@@ -167,6 +188,10 @@ async fn main() -> Result<()> {
 
     let root = fs::canonicalize(&config.path)
         .with_context(|| format!("Path not found: {}", config.path.display()))?;
+    let analysis_config = config.load_analysis_config(&root)?;
+    if let Some(path) = config.resolve_analysis_config_path(&root) {
+        println!("Using analysis config {}", path.display());
+    }
 
     let existing_cache: Option<CacheEntry<ScholarReport>> = Path::new(cache_path)
         .exists()
@@ -179,8 +204,11 @@ async fn main() -> Result<()> {
         .map(|c| c.file_hashes.clone())
         .unwrap_or_default();
 
-    let (project_hash, current_file_hashes) =
-        DiscoveryEngine::compute_file_hashes(&root, &cached_file_hashes)?;
+    let (project_hash, current_file_hashes) = DiscoveryEngine::compute_file_hashes_with_config(
+        &root,
+        &cached_file_hashes,
+        &analysis_config,
+    )?;
 
     let diff = DiscoveryEngine::diff_file_hashes(&current_file_hashes, &cached_file_hashes);
 
@@ -203,35 +231,37 @@ async fn main() -> Result<()> {
         diff.unchanged.len()
     );
 
-    let (_, total_files) = DiscoveryEngine::build_directory_tree(&root);
+    let all_files = DiscoveryEngine::list_project_file_paths_with_config(&root, &analysis_config);
+    let total_files = all_files.len();
 
     if total_files == 0 {
-        eprintln!("The file tree is empty. Nothing to document.");
+        if config.resolve_analysis_config_path(&root).is_some()
+            && analysis_config.has_active_filters()
+        {
+            eprintln!("No files matched the active analysis config.");
+        } else {
+            eprintln!("The file tree is empty. Nothing to document.");
+        }
         return Ok(());
     }
 
     println!("Skeletonizing {} files...", total_files);
 
-    let all_files: Vec<String> = {
-        let (listing, _) = DiscoveryEngine::build_directory_tree(&root);
-        listing.lines().map(|l| l.to_string()).collect()
-    };
+    let compact_gathered = DiscoveryEngine::gather_files(&root, &all_files);
 
-    let compact_gathered = DiscoveryEngine::gather_compact_context(&root, &all_files);
+    warn_failures(&compact_gathered);
 
-    for (path, reason) in &compact_gathered.failed {
-        eprintln!("[WARN] Could not process {}: {}", path, reason);
-    }
-
-    if compact_gathered.context.trim().is_empty() {
+    let compact_context = render_compact_context(&compact_gathered);
+    if compact_context.trim().is_empty() {
         eprintln!("No file content could be gathered.");
         return Ok(());
     }
 
-    println!("  Processed {} files.", compact_gathered.processed.len());
+    println!("  Processed {} files.", compact_gathered.files.len());
 
     println!("Building dependency graph...");
-    let dep_graph = DependencyGraph::build(&root, &all_files);
+    let dep_graph =
+        DependencyGraph::build_with_analysis_config(&root, &all_files, &analysis_config);
     let components = dep_graph.ranked_components(30);
 
     let ranking_summary = if components.is_empty() {
@@ -263,7 +293,7 @@ async fn main() -> Result<()> {
     println!("The scout is reading the code...");
 
     let scout_report = ai
-        .scout_repository(&compact_gathered.context, &ranking_summary)
+        .scout_repository(&compact_context, &ranking_summary)
         .await?;
 
     println!(
@@ -271,18 +301,17 @@ async fn main() -> Result<()> {
         scout_report.critical_files.len()
     );
 
-    let critical_gathered = DiscoveryEngine::gather_context(&root, &scout_report.critical_files);
+    let critical_gathered = DiscoveryEngine::gather_files(&root, &scout_report.critical_files);
 
-    for (path, reason) in &critical_gathered.failed {
-        eprintln!("[WARN] Could not process {}: {}", path, reason);
-    }
+    warn_failures(&critical_gathered);
 
-    if critical_gathered.context.trim().is_empty() {
+    let critical_context = render_prompt_context(&critical_gathered);
+    if critical_context.trim().is_empty() {
         eprintln!("No critical file content could be gathered.");
         return Ok(());
     }
 
-    for path in &critical_gathered.processed {
+    for path in critical_gathered.processed_paths() {
         println!("  . {}", path);
     }
 
@@ -330,7 +359,7 @@ async fn main() -> Result<()> {
     println!("The scholar is analyzing the system...");
 
     let architecture = ai
-        .analyze_architecture(&critical_gathered.context, &critical_ranking_summary)
+        .analyze_architecture(&critical_context, &critical_ranking_summary)
         .await?;
 
     println!("Scholar summary:");
@@ -346,11 +375,7 @@ async fn main() -> Result<()> {
     println!("Recording the lore...");
 
     let readme = ai
-        .generate_documentation(
-            &architecture,
-            &critical_gathered.context,
-            template.as_deref(),
-        )
+        .generate_documentation(&architecture, &critical_context, template.as_deref())
         .await?;
 
     fs::write(&config.output, readme)
