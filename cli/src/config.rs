@@ -1,5 +1,9 @@
+use anyhow::{Context, Result};
 use clap::Parser;
-use std::path::PathBuf;
+use lorekeeper_core::AnalysisConfig;
+use serde::Deserialize;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -37,4 +41,42 @@ pub struct AppConfig {
 
     #[arg(long)]
     pub inspect: Option<PathBuf>,
+
+    #[arg(long)]
+    pub analysis_config: Option<PathBuf>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct LorekeeperFileConfig {
+    #[serde(default)]
+    analysis: AnalysisConfig,
+}
+
+impl AppConfig {
+    pub fn resolve_analysis_config_path(&self, root: &Path) -> Option<PathBuf> {
+        if let Some(path) = &self.analysis_config {
+            return Some(path.clone());
+        }
+
+        let candidate = root.join("lorekeeper.toml");
+        if candidate.exists() {
+            Some(candidate)
+        } else {
+            None
+        }
+    }
+
+    pub fn load_analysis_config(&self, root: &Path) -> Result<AnalysisConfig> {
+        let Some(path) = self.resolve_analysis_config_path(root) else {
+            return Ok(AnalysisConfig::default());
+        };
+
+        let content = fs::read_to_string(&path)
+            .with_context(|| format!("Failed to read analysis config: {}", path.display()))?;
+
+        let parsed: LorekeeperFileConfig = toml::from_str(&content)
+            .with_context(|| format!("Failed to parse analysis config: {}", path.display()))?;
+
+        Ok(parsed.analysis)
+    }
 }
